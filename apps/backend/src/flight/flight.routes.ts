@@ -1,13 +1,14 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { zValidator } from '@hono/zod-validator'
-import { flightService } from '../container'
+import { flightService, flightEditService } from '../container'
 import {
   createFlightSchema as baseCreateFlightSchema,
   updateFlightSchema as baseUpdateFlightSchema,
   flightQuerySchema as baseFlightQuerySchema,
+  mergeFlightsSchema,
 } from '@helilog/shared'
-import { FlightNotFoundError } from './flight.errors'
+import { FlightNotFoundError, FlightMergeError } from './flight.errors'
 import { ModelNotFoundError } from '../model/model.errors'
 
 const createFlightSchema = baseCreateFlightSchema.extend({
@@ -67,6 +68,16 @@ const flights = new Hono()
       throw e
     }
   })
+  .get('/:id/merge-suggestion', async (c) => {
+    try {
+      const id = parseInt(c.req.param('id'))
+      const suggestion = await flightEditService.mergeSuggestion(id)
+      return c.json(suggestion)
+    } catch (e) {
+      if (e instanceof FlightNotFoundError) return c.json({ error: e.message }, 404)
+      throw e
+    }
+  })
   .get('/:id', async (c) => {
     try {
       const id = parseInt(c.req.param('id'))
@@ -84,6 +95,17 @@ const flights = new Hono()
       return c.json(flight, 201)
     } catch (e) {
       if (e instanceof ModelNotFoundError) return c.json({ error: e.message }, 404)
+      throw e
+    }
+  })
+  .post('/merge', zValidator('json', mergeFlightsSchema), async (c) => {
+    try {
+      const { ids } = c.req.valid('json')
+      const flight = await flightEditService.merge(ids)
+      return c.json(flight)
+    } catch (e) {
+      if (e instanceof FlightNotFoundError) return c.json({ error: e.message }, 404)
+      if (e instanceof FlightMergeError) return c.json({ error: e.message }, 400)
       throw e
     }
   })

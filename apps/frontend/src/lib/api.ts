@@ -73,6 +73,20 @@ export const flightApi = {
     const res = await client.api.flights[':id'].$delete({ param: { id: String(id) } })
     return res.json()
   },
+  merge: async (ids: number[]) => {
+    const res = await client.api.flights.merge.$post({ json: { ids } })
+    const body = await res.json()
+    if ('error' in body) throw new Error(body.error)
+    return body
+  },
+  mergeSuggestion: async (id: number) => {
+    const res = await client.api.flights[':id']['merge-suggestion'].$get({
+      param: { id: String(id) },
+    })
+    const body = await res.json()
+    if ('error' in body) throw new Error(body.error)
+    return body
+  },
   getTelemetry: async (id: number) => {
     const res = await client.api.flights[':id'].telemetry.$get({ param: { id: String(id) } })
     const body = await res.json()

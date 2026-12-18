@@ -5,3 +5,5 @@ export class FlightNotFoundError extends AppError {
     super(`Flight with id ${id} not found`)
   }
 }
+
+export class FlightMergeError extends AppError {}

@@ -19,6 +19,10 @@ export const createFlightSchema = z.object({
 
 export const updateFlightSchema = createFlightSchema.partial()
 
+export const mergeFlightsSchema = z.object({
+  ids: z.array(z.number().int().positive()).min(2),
+})
+
 export const flightQuerySchema = z.object({
   startDate: z.string().optional(),
   endDate: z.string().optional(),
@@ -52,6 +56,7 @@ export type UpdateModelInput = z.infer<typeof updateModelSchema>
 export type MergeModelInput = z.infer<typeof mergeModelSchema>
 export type CreateFlightInput = z.infer<typeof createFlightSchema>
 export type UpdateFlightInput = z.infer<typeof updateFlightSchema>
+export type MergeFlightsInput = z.infer<typeof mergeFlightsSchema>
 export type CreateMaintenanceInput = z.infer<typeof createMaintenanceSchema>
 export type FlightQueryInput = z.infer<typeof flightQuerySchema>
 export type CreateBatteryInput = z.infer<typeof createBatterySchema>

@@ -1,5 +1,5 @@
 import { useParams, useNavigate } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { flightApi, flightKeys } from '../lib/api'
 import { formatDateTime, formatDuration, formatOptional } from '../lib/format'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -9,6 +9,7 @@ import TelemetryChart from './TelemetryChart'
 export default function FlightDetail() {
   const { id } = useParams()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const flightId = Number(id)
 
   const {
@@ -18,6 +19,22 @@ export default function FlightDetail() {
   } = useQuery({
     queryKey: flightKeys.detail(flightId),
     queryFn: () => flightApi.getById(flightId),
+  })
+
+  // Only offered when the immediately-preceding same-model flight looks like the
+  // first half of this one (same battery, brief motor-off pause).
+  const { data: mergeSuggestion } = useQuery({
+    queryKey: [...flightKeys.detail(flightId), 'merge-suggestion'],
+    queryFn: () => flightApi.mergeSuggestion(flightId),
+  })
+  const mergeIntoId = mergeSuggestion?.previousFlightId ?? null
+
+  const mergeMut = useMutation({
+    mutationFn: () => flightApi.merge([mergeIntoId!, flightId]),
+    onSuccess: (survivor) => {
+      queryClient.invalidateQueries({ queryKey: ['flights'] })
+      navigate(`/flights/${survivor.id}`)
+    },
   })
 
   if (isPending) return <p className="py-12 text-center text-muted-foreground">Loading flight…</p>
@@ -55,7 +72,28 @@ export default function FlightDetail() {
             @ {formatDateTime(flight.date)}
           </span>
         </h1>
+        {mergeIntoId && (
+          <div className="ml-auto">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={mergeMut.isPending}
+              onClick={() => {
+                if (
+                  window.confirm(
+                    'This looks like the second half of the previous flight (same battery, brief motor-off pause). Merge them into one flight?',
+                  )
+                ) {
+                  mergeMut.mutate()
+                }
+              }}
+            >
+              Merge with previous
+            </Button>
+          </div>
+        )}
       </div>
+      {mergeMut.error && <p className="text-sm text-brand-punch">{mergeMut.error.message}</p>}
 
       <Card>
         <CardHeader className="pb-8">
