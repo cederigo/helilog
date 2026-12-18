@@ -54,7 +54,11 @@ export interface ParserOptionsMap {
 }
 
 export interface ImportParser<TOptions = Record<string, never>> {
-  parse(rawDataPath: string, options: TOptions): Promise<ParsedImport>
+  parse(
+    rawDataPath: string,
+    options: TOptions,
+    onProgress?: import('./import.progress').ProgressReporter,
+  ): Promise<ParsedImport>
 }
 
 // Fully-typed parsers registry

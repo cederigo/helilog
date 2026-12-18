@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { importApi } from '../../lib/api'
 import type { ImportRecord } from '../../lib/api'
 import { cn } from '@/lib/utils'
-import ImportBusy from './ImportBusy'
+import UploadBusy, { type UploadState } from './UploadBusy'
 import { dedupeByName, filesFromDataTransfer, isCsv, isEdgetxName } from './dropUtils'
 
 interface EdgetxDropFormProps {
@@ -25,18 +25,36 @@ export default function EdgetxDropForm({ onDone, onCancel }: EdgetxDropFormProps
     setFiles((prev) => dedupeByName([...prev, ...csvs]))
   }
 
+  const [upload, setUpload] = useState<UploadState | null>(null)
+
   const mutation = useMutation({
     mutationFn: async () => {
+      // Read each file into memory first (with a counter) so the upload streams
+      // from RAM. Browsers otherwise read every File lazily off disk while
+      // uploading, which is slow for a big logs folder on a slow/remote volume.
+      setUpload({ phase: 'reading', percent: 0, read: 0, total: files.length })
       const form = new FormData()
       form.set('format', 'edgetx')
-      for (const file of files) form.append('files[]', file, file.name)
-      return importApi.create(form)
+      for (let i = 0; i < files.length; i++) {
+        const buf = await files[i].arrayBuffer()
+        form.append('files[]', new File([buf], files[i].name), files[i].name)
+        setUpload({
+          phase: 'reading',
+          read: i + 1,
+          total: files.length,
+          percent: Math.round(((i + 1) / files.length) * 100),
+        })
+      }
+
+      setUpload({ phase: 'uploading', percent: 0 })
+      return importApi.create(form, (percent) => setUpload({ phase: 'uploading', percent }))
     },
     onSuccess: onDone,
+    onSettled: () => setUpload(null),
   })
 
   if (mutation.isPending) {
-    return <ImportBusy message="Parsing your EdgeTX logs…" />
+    return <UploadBusy state={upload} />
   }
 
   const skipped = files.filter((f) => !isEdgetxName(f.name))

@@ -8,6 +8,7 @@ import type {
   ParsedTelemetryPoint,
   VbarV2Options,
 } from '../import.types'
+import type { ProgressReporter } from '../import.progress'
 
 // VBar Cloud (vstabi.info) import parser — vbar_v2
 //
@@ -166,12 +167,17 @@ async function downloadFlights(
   cookie: string,
   destDir: string,
   sid: string,
+  onProgress?: ProgressReporter,
 ): Promise<void> {
   fs.mkdirSync(destDir, { recursive: true })
 
   let fetchCount = 0
   for (let i = 0; i < flightIds.length; i++) {
     const flightId = flightIds[i]
+    await onProgress?.report({
+      processed: i + 1,
+      message: `Downloading flight ${i + 1} of ${flightIds.length}…`,
+    })
 
     // Skip flights whose CSV files already exist on disk
     if (fs.existsSync(path.join(destDir, `F${flightId}_event.csv`))) {
@@ -199,6 +205,7 @@ async function downloadFlights(
       fs.writeFileSync(path.join(destDir, `F${flightId}_event.csv`), eventLog, 'utf8')
     } else {
       console.warn(`Warning: no event log found for flight ${flightId}, skipping...`)
+      await onProgress?.warn(`Flight ${flightId}: no event log on VBar Cloud — skipped`)
     }
     if (telemetry) {
       fs.writeFileSync(path.join(destDir, `F${flightId}_telemetry.csv`), telemetry, 'utf8')
@@ -573,7 +580,11 @@ export function annotateFlightsWithBatteries(
 // -----------------------------------------------------------------
 
 export const vbarV2Parser: ImportParser<VbarV2Options> = {
-  async parse(rawDataPath: string, options: VbarV2Options): Promise<ParsedImport> {
+  async parse(
+    rawDataPath: string,
+    options: VbarV2Options,
+    onProgress?: ProgressReporter,
+  ): Promise<ParsedImport> {
     const { username, password } = options
 
     if (!username || !password) {
@@ -581,19 +592,34 @@ export const vbarV2Parser: ImportParser<VbarV2Options> = {
     }
 
     // Download phase: login, fetch full flight list, download only flights missing on disk
+    await onProgress?.report({ phase: 'login', message: 'Logging in to VBar Cloud…' })
     const cookie = await login(username, password)
     console.log('Login successful, session cookie obtained. Starting flight list retrieval...')
+    await onProgress?.report({ phase: 'flights', message: 'Retrieving flight list…' })
     const { flightIds, sid } = await fetchAllFlightIds(cookie)
     console.log(`Retrieved ${flightIds.length} flight IDs. Starting download of flight data...`)
-    await downloadFlights(flightIds, cookie, rawDataPath, sid)
+    await onProgress?.report({
+      phase: 'flights',
+      total: flightIds.length,
+      processed: 0,
+      message: `Found ${flightIds.length} flight${flightIds.length === 1 ? '' : 's'}`,
+    })
+    await downloadFlights(flightIds, cookie, rawDataPath, sid, onProgress)
 
     const parsed = parseCsvFiles(rawDataPath)
 
     // Battery phase: overview list → per-battery flight-log CSV → flight links.
     // Pack metadata stays in memory (never written to disk).
     try {
+      await onProgress?.report({ phase: 'batteries', message: 'Retrieving battery list…' })
       const { batteries: infos, sid: battSid } = await fetchAllBatteryInfos(cookie)
       console.log(`Retrieved ${infos.length} batteries. Downloading battery logs...`)
+      await onProgress?.report({
+        phase: 'batteries',
+        total: infos.length,
+        processed: 0,
+        message: `Downloading ${infos.length} battery log${infos.length === 1 ? '' : 's'}…`,
+      })
       await downloadBatteryLogs(
         infos.map((b) => b.id),
         cookie,
@@ -605,6 +631,7 @@ export const vbarV2Parser: ImportParser<VbarV2Options> = {
       parsed.batteries = batteries.map(({ name, capacity, cells }) => ({ name, capacity, cells }))
     } catch (e) {
       console.warn('vbar_v2: battery extraction failed, continuing without batteries', e)
+      await onProgress?.warn('Battery data could not be downloaded from VBar Cloud')
     }
 
     return parsed

@@ -8,6 +8,7 @@ import flights from './flight/flight.routes'
 import stats from './stats/stats.routes'
 import maintenance from './maintenance/maintenance.routes'
 import imports from './import/import.routes'
+import { markStaleImportsFailed } from './import/import.service'
 
 const app = new Hono()
   .use('*', logger())
@@ -39,3 +40,6 @@ serve({
   fetch: app.fetch,
   port,
 })
+
+// Fail any import left "running" by a previous process so the UI stops polling it.
+void markStaleImportsFailed().catch((err) => console.error('stale-import sweep failed', err))

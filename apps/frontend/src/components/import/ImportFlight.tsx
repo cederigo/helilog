@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
@@ -7,6 +8,7 @@ import SourcePicker from './SourcePicker'
 import ManualFlightForm from './ManualFlightForm'
 import EdgetxDropForm from './EdgetxDropForm'
 import VbarCredentialsForm, { type VbarCredentials } from './VbarCredentialsForm'
+import ImportProgress from './ImportProgress'
 import ImportResult from './ImportResult'
 import ImportHistory from './ImportHistory'
 import { invalidateImportData } from './invalidate'
@@ -62,12 +64,21 @@ export function ManualImport() {
 export function EdgetxImport() {
   const navigate = useNavigate()
   const finish = useFinishImport()
-  return <EdgetxDropForm onDone={finish} onCancel={() => navigate('/import')} />
+  const [startedId, setStartedId] = useState<number | null>(null)
+
+  if (startedId != null) {
+    return (
+      <ImportProgress importId={startedId} onComplete={finish} onRetry={() => setStartedId(null)} />
+    )
+  }
+
+  return <EdgetxDropForm onDone={(r) => setStartedId(r.id)} onCancel={() => navigate('/import')} />
 }
 
 export function VbarImport() {
   const navigate = useNavigate()
   const finish = useFinishImport()
+  const [startedId, setStartedId] = useState<number | null>(null)
 
   const importVbar = (creds: VbarCredentials) => {
     const form = new FormData()
@@ -80,13 +91,21 @@ export function VbarImport() {
   return (
     <div className="flex flex-col gap-4">
       <h2 className="text-lg font-black tracking-tight">Import from VBar Cloud</h2>
-      <VbarCredentialsForm
-        submitLabel="Import"
-        showDescription
-        onSubmit={importVbar}
-        onDone={finish}
-        onCancel={() => navigate('/import')}
-      />
+      {startedId != null ? (
+        <ImportProgress
+          importId={startedId}
+          onComplete={finish}
+          onRetry={() => setStartedId(null)}
+        />
+      ) : (
+        <VbarCredentialsForm
+          submitLabel="Import"
+          showDescription
+          onSubmit={importVbar}
+          onDone={(r) => setStartedId(r.id)}
+          onCancel={() => navigate('/import')}
+        />
+      )}
     </div>
   )
 }

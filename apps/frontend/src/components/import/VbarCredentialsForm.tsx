@@ -44,9 +44,7 @@ export default function VbarCredentialsForm({
   })
 
   if (mutation.isPending) {
-    return (
-      <ImportBusy message="Contacting VBar Cloud and downloading your flights — this can take a few minutes." />
-    )
+    return <ImportBusy message="Starting the import…" />
   }
 
   const canSubmit = username.trim().length > 0 && password.length > 0

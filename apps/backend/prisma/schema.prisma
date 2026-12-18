@@ -17,6 +17,17 @@ model Import {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  // Background-job progress. An import runs asynchronously after create();
+  // the frontend polls the row until status leaves "running".
+  status     String    @default("running") // "running" | "complete" | "error"
+  phase      String?   // "login" | "flights" | "batteries" | "persist"
+  message    String?   // human text for the current phase
+  processed    Int?    // progress counter (e.g. flights downloaded)
+  total        Int?    // progress target
+  errorMessage String? // failure message when status = "error"
+  warnings     String? // JSON-encoded string[] of non-fatal issues
+  finishedAt DateTime?
+
   models Model[]
   flights     Flight[]
   batteries   Battery[]

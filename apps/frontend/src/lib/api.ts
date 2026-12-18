@@ -134,13 +134,36 @@ export const importApi = {
     return body
   },
   // POST /api/imports takes multipart/form-data (files[], format, options, description),
-  // which the Hono RPC client does not type — send a real FormData.
-  create: async (form: FormData) => {
-    const res = await fetch(`${API_BASE_URL}/api/imports`, { method: 'POST', body: form })
-    const body = await res.json()
-    if (!res.ok) throw new Error((body as { error?: string }).error ?? 'Import failed')
-    return body as Awaited<ReturnType<typeof importApi.getById>>
-  },
+  // which the Hono RPC client does not type — send a real FormData. Uses XHR (not
+  // fetch) so the caller can show upload progress; onUploadProgress gets 0–100.
+  create: (form: FormData, onUploadProgress?: (percent: number) => void) =>
+    new Promise<Awaited<ReturnType<typeof importApi.getById>>>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('POST', `${API_BASE_URL}/api/imports`)
+      xhr.responseType = 'text'
+      xhr.upload.addEventListener('progress', (e) => {
+        if (e.lengthComputable && onUploadProgress) {
+          onUploadProgress(Math.round((e.loaded / e.total) * 100))
+        }
+      })
+      xhr.addEventListener('load', () => {
+        let body: { error?: string } | Awaited<ReturnType<typeof importApi.getById>>
+        try {
+          body = JSON.parse(xhr.responseText)
+        } catch {
+          reject(new Error('Import failed: invalid server response'))
+          return
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(body as Awaited<ReturnType<typeof importApi.getById>>)
+        } else {
+          reject(new Error((body as { error?: string }).error ?? 'Import failed'))
+        }
+      })
+      xhr.addEventListener('error', () => reject(new Error('Network error during upload')))
+      xhr.addEventListener('abort', () => reject(new Error('Upload cancelled')))
+      xhr.send(form)
+    }),
   remove: async (id: number) => {
     const res = await client.api.imports[':id'].$delete({ param: { id: String(id) } })
     const body = await res.json()

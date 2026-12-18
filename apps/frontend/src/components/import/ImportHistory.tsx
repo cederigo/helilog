@@ -21,7 +21,11 @@ export default function ImportHistory() {
   const queryClient = useQueryClient()
   const [reimportId, setReimportId] = useState<number | null>(null)
 
-  const importsQuery = useQuery({ queryKey: importKeys.all, queryFn: importApi.list })
+  const importsQuery = useQuery({
+    queryKey: importKeys.all,
+    queryFn: importApi.list,
+    refetchInterval: (q) => (q.state.data?.some((imp) => imp.status === 'running') ? 2000 : false),
+  })
 
   const deleteMut = useMutation({
     mutationFn: (id: number) => importApi.remove(id),
@@ -65,16 +69,39 @@ export default function ImportHistory() {
                   <TableCell className="text-sm tabular-nums">
                     {formatDateTime(imp.createdAt)}
                   </TableCell>
-                  <TableCell className="text-sm tabular-nums">{imp.counts.flights}</TableCell>
-                  <TableCell className="text-sm tabular-nums">{imp.counts.batteries}</TableCell>
-                  <TableCell className="text-sm tabular-nums">{imp.counts.models}</TableCell>
+                  {imp.status === 'running' ? (
+                    <TableCell colSpan={3} className="text-sm text-muted-foreground">
+                      <span className="inline-flex items-center gap-2">
+                        <Badge>Running</Badge>
+                        {imp.message ??
+                          (typeof imp.total === 'number'
+                            ? `${imp.processed ?? 0} / ${imp.total}`
+                            : 'Working…')}
+                      </span>
+                    </TableCell>
+                  ) : imp.status === 'error' ? (
+                    <TableCell colSpan={3} className="text-sm">
+                      <span className="inline-flex items-center gap-2">
+                        <Badge variant="destructive">Error</Badge>
+                        <span className="text-muted-foreground">{imp.errorMessage}</span>
+                      </span>
+                    </TableCell>
+                  ) : (
+                    <>
+                      <TableCell className="text-sm tabular-nums">{imp.counts.flights}</TableCell>
+                      <TableCell className="text-sm tabular-nums">{imp.counts.batteries}</TableCell>
+                      <TableCell className="text-sm tabular-nums">{imp.counts.models}</TableCell>
+                    </>
+                  )}
                   <TableCell>
                     <div className="flex justify-end gap-1">
                       <Button
                         variant="ghost"
                         size="icon"
                         title="Re-import"
-                        disabled={reimportMut.isPending || deleteMut.isPending}
+                        disabled={
+                          reimportMut.isPending || deleteMut.isPending || imp.status === 'running'
+                        }
                         onClick={() => {
                           if (imp.format === 'vbar_v2') {
                             setReimportId((cur) => (cur === imp.id ? null : imp.id))
@@ -89,7 +116,9 @@ export default function ImportHistory() {
                         variant="ghost"
                         size="icon"
                         title="Delete import"
-                        disabled={reimportMut.isPending || deleteMut.isPending}
+                        disabled={
+                          reimportMut.isPending || deleteMut.isPending || imp.status === 'running'
+                        }
                         onClick={() => {
                           if (window.confirm('Delete this import and all flights it created?')) {
                             deleteMut.mutate(imp.id)

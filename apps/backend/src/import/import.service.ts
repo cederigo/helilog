@@ -4,6 +4,7 @@ import prisma from '../db'
 import { parsers } from './parsers'
 import { normalizeModelName } from '../model/model.name'
 import type { ParsedImport } from './import.types'
+import { createProgressReporter, type ProgressReporter } from './import.progress'
 
 const BASE_DATA_DIR = process.env.IMPORT_DATA_DIR ?? 'data/imports'
 
@@ -31,8 +32,13 @@ async function saveFiles(dir: string, files: File[]): Promise<void> {
   }
 }
 
-async function persistParsedImport(importId: number, parsed: ParsedImport): Promise<void> {
-  await prisma.$transaction(async (tx) => {
+async function persistParsedImport(
+  importId: number,
+  parsed: ParsedImport,
+  reporter: ProgressReporter,
+): Promise<void> {
+  // Models + batteries first: few rows, kept atomic in a short transaction.
+  const { modelIdMap, batteryIdMap } = await prisma.$transaction(async (tx) => {
     // Create models. Match against every existing model by a normalized name so
     // that "Logo 700", "Logo-700" and "logo700" resolve to one model instead of
     // spawning duplicates. The first-seen spelling stays as the stored name.
@@ -65,55 +71,131 @@ async function persistParsedImport(importId: number, parsed: ParsedImport): Prom
       batteryIdMap.set(battery.name, row.id)
     }
 
-    // Create flights + telemetry
-    for (const flight of parsed.flights) {
-      const modelId = modelIdMap.get(flight.modelName)
-      if (!modelId) continue
-
-      const batteryId = flight.batteryName ? (batteryIdMap.get(flight.batteryName) ?? null) : null
-
-      // Idempotency: skip a flight that already exists for this model at the same
-      // start time (e.g. re-uploading the same EdgeTX logs). Backfill the battery
-      // link when a prior import created the flight without one.
-      const existing = await tx.flight.findFirst({ where: { modelId, date: flight.date } })
-      if (existing) {
-        if (batteryId && existing.batteryId == null) {
-          await tx.flight.update({ where: { id: existing.id }, data: { batteryId } })
-        }
-        continue
-      }
-
-      const created = await tx.flight.create({
-        data: {
-          modelId,
-          importId,
-          batteryId,
-          date: flight.date,
-          duration: flight.duration,
-          minVoltage: flight.minVoltage,
-          maxCurrent: flight.maxCurrent,
-          maxPower: flight.maxPower,
-          maxRPM: flight.maxRPM,
-          chargeUsed: flight.chargeUsed,
-        },
-      })
-
-      if (flight.telemetry.length > 0) {
-        await tx.flightTelemetryPoint.createMany({
-          data: flight.telemetry.map((t) => ({
-            flightId: created.id,
-            timestamp: t.timestamp,
-            current: t.current,
-            voltage: t.voltage,
-            chargeUsed: t.chargeUsed,
-            headspeed: t.headspeed,
-            pwm: t.pwm,
-            temp: t.temp,
-          })),
-        })
-      }
-    }
+    return { modelIdMap, batteryIdMap }
   })
+
+  // Flights + telemetry: potentially thousands of rows. Done outside a
+  // transaction so progress is reportable per flight and a long import never
+  // holds the SQLite write lock open. A mid-way failure leaves partial flights
+  // tagged with importId — cleared on reimport or when the failed import is
+  // deleted; the findFirst check keeps a retry idempotent.
+  const total = parsed.flights.length
+  await reporter.report({
+    phase: 'persist',
+    processed: 0,
+    total,
+    message: `Saving ${total} flight${total === 1 ? '' : 's'}…`,
+  })
+
+  let skipped = 0
+  for (let i = 0; i < parsed.flights.length; i++) {
+    const flight = parsed.flights[i]
+    await reporter.report({
+      phase: 'persist',
+      processed: i + 1,
+      total,
+      message: `Saving flight ${i + 1} of ${total}…`,
+    })
+
+    const modelId = modelIdMap.get(flight.modelName)
+    if (!modelId) continue
+
+    const batteryId = flight.batteryName ? (batteryIdMap.get(flight.batteryName) ?? null) : null
+
+    // Idempotency: skip a flight that already exists for this model at the same
+    // start time (e.g. re-uploading the same EdgeTX logs). Backfill the battery
+    // link when a prior import created the flight without one.
+    const existing = await prisma.flight.findFirst({ where: { modelId, date: flight.date } })
+    if (existing) {
+      if (batteryId && existing.batteryId == null) {
+        await prisma.flight.update({ where: { id: existing.id }, data: { batteryId } })
+      }
+      skipped++
+      continue
+    }
+
+    const created = await prisma.flight.create({
+      data: {
+        modelId,
+        importId,
+        batteryId,
+        date: flight.date,
+        duration: flight.duration,
+        minVoltage: flight.minVoltage,
+        maxCurrent: flight.maxCurrent,
+        maxPower: flight.maxPower,
+        maxRPM: flight.maxRPM,
+        chargeUsed: flight.chargeUsed,
+      },
+    })
+
+    if (flight.telemetry.length > 0) {
+      await prisma.flightTelemetryPoint.createMany({
+        data: flight.telemetry.map((t) => ({
+          flightId: created.id,
+          timestamp: t.timestamp,
+          current: t.current,
+          voltage: t.voltage,
+          chargeUsed: t.chargeUsed,
+          headspeed: t.headspeed,
+          pwm: t.pwm,
+          temp: t.temp,
+        })),
+      })
+    }
+  }
+
+  if (skipped > 0) {
+    await reporter.warn(
+      `${skipped} flight${skipped === 1 ? '' : 's'} already imported — skipped (matched by model and start time)`,
+    )
+  }
+}
+
+// Runs the parse → persist pipeline in the background after create()
+// or reimport() has returned. All progress and any failure is written to the
+// Import row; the frontend polls it.
+async function runImport(
+  importId: number,
+  format: string,
+  dir: string,
+  options: Record<string, string>,
+): Promise<void> {
+  const reporter = createProgressReporter(importId)
+  try {
+    const parser = parsers[format as keyof typeof parsers] as unknown as {
+      parse(
+        rawDataPath: string,
+        options: Record<string, string>,
+        onProgress?: ProgressReporter,
+      ): Promise<ParsedImport>
+    }
+    const parsed = await parser.parse(dir, options, reporter)
+    await persistParsedImport(importId, parsed, reporter)
+
+    await prisma.import.update({
+      where: { id: importId },
+      data: {
+        status: 'complete',
+        phase: null,
+        message: null,
+        processed: null,
+        total: null,
+        finishedAt: new Date(),
+      },
+    })
+  } catch (err) {
+    console.error(`import ${importId} failed`, err)
+    await prisma.import.update({
+      where: { id: importId },
+      data: {
+        status: 'error',
+        phase: null,
+        errorMessage: err instanceof Error ? err.message : String(err),
+        finishedAt: new Date(),
+      },
+    })
+  }
 }
 
 async function deleteLinkedEntities(importId: number): Promise<void> {
@@ -152,11 +234,9 @@ export const importService = {
       data: { rawDataPath: dir },
     })
 
-    const parser = parsers[format as keyof typeof parsers] as unknown as {
-      parse(rawDataPath: string, options: Record<string, string>): Promise<ParsedImport>
-    }
-    const parsed = await parser.parse(dir, options)
-    await persistParsedImport(record.id, parsed)
+    // Run the pipeline in the background; the row is returned in "running" state
+    // and the frontend polls it until status leaves "running".
+    void runImport(record.id, format, dir, options)
 
     return importService.getById(record.id)
   },
@@ -208,12 +288,38 @@ export const importService = {
 
     await deleteLinkedEntities(id)
 
-    const parser = parsers[record.format as keyof typeof parsers] as unknown as {
-      parse(rawDataPath: string, options: Record<string, string>): Promise<ParsedImport>
-    }
-    const parsed = await parser.parse(record.rawDataPath, options)
-    await persistParsedImport(id, parsed)
+    // Reset progress fields and re-run the pipeline in the background.
+    await prisma.import.update({
+      where: { id },
+      data: {
+        status: 'running',
+        phase: null,
+        message: null,
+        processed: null,
+        total: null,
+        errorMessage: null,
+        warnings: null,
+        finishedAt: null,
+      },
+    })
+
+    void runImport(id, record.format, record.rawDataPath, options)
 
     return importService.getById(id)
   },
+}
+
+// Any Import still "running" at startup belonged to a process that is now gone
+// (single-process server) — mark it failed so the UI stops polling it forever.
+export async function markStaleImportsFailed(): Promise<void> {
+  const { count } = await prisma.import.updateMany({
+    where: { status: 'running' },
+    data: {
+      status: 'error',
+      phase: null,
+      errorMessage: 'Interrupted by a server restart',
+      finishedAt: new Date(),
+    },
+  })
+  if (count > 0) console.log(`marked ${count} stale import(s) as failed`)
 }

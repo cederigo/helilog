@@ -3,6 +3,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import type { ImportRecord } from '../../lib/api'
+import { parseWarnings } from './warnings'
 
 interface ImportResultProps {
   result: ImportRecord
@@ -12,6 +13,7 @@ interface ImportResultProps {
 export default function ImportResult({ result, onImportMore }: ImportResultProps) {
   const navigate = useNavigate()
   const { counts } = result
+  const warnings = parseWarnings(result.warnings)
 
   const tiles = [
     { label: 'Flights', value: counts.flights },
@@ -41,6 +43,21 @@ export default function ImportResult({ result, onImportMore }: ImportResultProps
           <AlertTitle>No new flights were added</AlertTitle>
           <AlertDescription>
             These logs may already have been imported — flights are matched by model and start time.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {warnings.length > 0 && (
+        <Alert>
+          <AlertTitle>
+            {warnings.length} warning{warnings.length === 1 ? '' : 's'}
+          </AlertTitle>
+          <AlertDescription>
+            <ul className="list-disc pl-4">
+              {warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}
