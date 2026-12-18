@@ -16,6 +16,8 @@ export class PrismaFlightRepository implements FlightRepository {
 
     if (filters.modelId) where.modelId = filters.modelId
     if (filters.batteryId) where.batteryId = filters.batteryId
+    // Search matches the related model's name (SQLite LIKE is case-insensitive for ASCII)
+    if (filters.search) where.model = { name: { contains: filters.search } }
 
     if (filters.startDate || filters.endDate) {
       where.date = {}

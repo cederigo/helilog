@@ -11,22 +11,52 @@ import {
 } from '@/components/ui/table'
 
 export type FlightRow = Awaited<ReturnType<typeof flightApi.getAll>>['flights'][number]
+export type FlightSortColumn = 'date' | 'duration'
+export type FlightSortOrder = 'asc' | 'desc'
 
 interface FlightTableProps {
   flights: FlightRow[]
   hideModel?: boolean
+  sortBy?: FlightSortColumn
+  sortOrder?: FlightSortOrder
+  onSortChange?: (column: FlightSortColumn) => void
 }
 
-export default function FlightTable({ flights, hideModel = false }: FlightTableProps) {
+export default function FlightTable({
+  flights,
+  hideModel = false,
+  sortBy,
+  sortOrder,
+  onSortChange,
+}: FlightTableProps) {
   const navigate = useNavigate()
+
+  const sortableHead = (column: FlightSortColumn, label: string) => {
+    if (!onSortChange)
+      return <TableHead className="text-xs uppercase tracking-widest">{label}</TableHead>
+
+    const isActive = sortBy === column
+    return (
+      <TableHead className="p-0">
+        <button
+          type="button"
+          onClick={() => onSortChange(column)}
+          className="flex h-12 w-full items-center gap-1 px-4 text-left text-xs uppercase tracking-widest text-muted-foreground hover:text-foreground cursor-pointer"
+        >
+          {label}
+          {isActive && <span aria-hidden="true">{sortOrder === 'asc' ? '↑' : '↓'}</span>}
+        </button>
+      </TableHead>
+    )
+  }
 
   return (
     <Table>
       <TableHeader>
         <TableRow>
-          <TableHead className="text-xs uppercase tracking-widest">Date</TableHead>
+          {sortableHead('date', 'Date')}
           {!hideModel && <TableHead className="text-xs uppercase tracking-widest">Model</TableHead>}
-          <TableHead className="text-xs uppercase tracking-widest">Duration</TableHead>
+          {sortableHead('duration', 'Duration')}
           <TableHead className="text-xs uppercase tracking-widest">Max RPM</TableHead>
           <TableHead className="text-xs uppercase tracking-widest">Max Power</TableHead>
           <TableHead className="text-xs uppercase tracking-widest">Charge Used</TableHead>

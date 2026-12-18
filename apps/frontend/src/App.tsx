@@ -1,6 +1,7 @@
 import { BrowserRouter as Router, Routes, Route, Link } from 'react-router-dom'
 import Dashboard from './components/Dashboard'
 import FlightDetail from './components/FlightDetail'
+import FlightList from './components/FlightList'
 import ModelDetail from './components/ModelDetail'
 import BatteryList from './components/BatteryList'
 import BatteryDetail from './components/BatteryDetail'
@@ -52,6 +53,7 @@ function App() {
               <Route path="vbar" element={<VbarImport />} />
               <Route path="result" element={<ImportComplete />} />
             </Route>
+            <Route path="/flights" element={<FlightList />} />
             <Route path="/flights/:id" element={<FlightDetail />} />
             <Route path="/models/:id" element={<ModelDetail />} />
             <Route path="/batteries" element={<BatteryList />} />
