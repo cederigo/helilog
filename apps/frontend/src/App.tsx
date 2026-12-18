@@ -2,6 +2,8 @@ import { BrowserRouter as Router, Routes, Route, Link } from 'react-router-dom'
 import Dashboard from './components/Dashboard'
 import FlightDetail from './components/FlightDetail'
 import ModelDetail from './components/ModelDetail'
+import BatteryList from './components/BatteryList'
+import BatteryDetail from './components/BatteryDetail'
 import ImportFlight, {
   ImportChooser,
   ManualImport,
@@ -32,6 +34,12 @@ function App() {
               </Link>
             </li>
           </ul> */}
+          <Link
+            to="/batteries"
+            className="text-sm font-medium text-muted-foreground hover:text-foreground transition-colors no-underline"
+          >
+            Batteries
+          </Link>
         </nav>
 
         <main className="max-w-5xl mx-auto px-6 py-8">
@@ -46,6 +54,8 @@ function App() {
             </Route>
             <Route path="/flights/:id" element={<FlightDetail />} />
             <Route path="/models/:id" element={<ModelDetail />} />
+            <Route path="/batteries" element={<BatteryList />} />
+            <Route path="/batteries/:id" element={<BatteryDetail />} />
           </Routes>
         </main>
       </div>

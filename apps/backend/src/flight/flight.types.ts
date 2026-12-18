@@ -17,8 +17,12 @@ export type CreateFlightInput = Omit<SharedCreateFlightInput, 'date'> & {
   date: Date
 }
 export type UpdateFlightInput = Partial<Omit<CreateFlightInput, 'modelId'> & { modelId?: number }>
-export type FlightFilters = Omit<SharedFlightQueryInput, 'startDate' | 'endDate' | 'modelId'> & {
+export type FlightFilters = Omit<
+  SharedFlightQueryInput,
+  'startDate' | 'endDate' | 'modelId' | 'batteryId'
+> & {
   startDate?: Date
   endDate?: Date
   modelId?: number
+  batteryId?: number
 }

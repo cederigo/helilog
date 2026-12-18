@@ -41,15 +41,19 @@ const flightQuerySchema = baseFlightQuerySchema.extend({
     .string()
     .optional()
     .transform((s) => (s ? parseInt(s) : undefined)),
+  batteryId: z
+    .string()
+    .optional()
+    .transform((s) => (s ? parseInt(s) : undefined)),
 })
 
 const flights = new Hono()
   .get('/', zValidator('query', flightQuerySchema), async (c) => {
-    const { startDate, endDate, sortBy, sortOrder, search, modelId, page, limit } =
+    const { startDate, endDate, sortBy, sortOrder, search, modelId, batteryId, page, limit } =
       c.req.valid('query')
 
     const { flights: flightList, total } = await flightService.list(
-      { startDate, endDate, sortBy, sortOrder, search, modelId },
+      { startDate, endDate, sortBy, sortOrder, search, modelId, batteryId },
       { page, limit },
     )
 

@@ -1,4 +1,4 @@
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { flightApi, flightKeys } from '../lib/api'
 import { formatDateTime, formatDuration, formatOptional } from '../lib/format'
@@ -109,6 +109,24 @@ export default function FlightDetail() {
                 <dd className="text-sm font-medium">{value}</dd>
               </div>
             ))}
+            <div>
+              <dt className="text-xs uppercase tracking-widest text-muted-foreground mb-0.5">
+                Battery
+              </dt>
+              <dd className="text-sm font-medium">
+                {flight.battery ? (
+                  <Link
+                    to={`/batteries/${flight.battery.id}`}
+                    className="text-brand-sky hover:underline"
+                  >
+                    {flight.battery.name} ({flight.battery.capacity} mAh · {flight.battery.cells}
+                    S)
+                  </Link>
+                ) : (
+                  '—'
+                )}
+              </dd>
+            </div>
           </dl>
         </CardContent>
       </Card>

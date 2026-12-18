@@ -29,6 +29,7 @@ export const flightQuerySchema = z.object({
   sortBy: z.enum(['date', 'duration']).optional(),
   sortOrder: z.enum(['asc', 'desc']).optional(),
   modelId: z.string().optional(),
+  batteryId: z.string().optional(),
   search: z.string().optional(),
   page: z.string().optional(),
   limit: z.string().optional(),

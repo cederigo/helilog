@@ -1,6 +1,6 @@
 import { useNavigate } from 'react-router-dom'
 import { useQueries } from '@tanstack/react-query'
-import { statsApi, statsKeys } from '../lib/api'
+import { statsApi, statsKeys, batteryApi, batteryKeys } from '../lib/api'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import FlightTable from './FlightTable'
@@ -8,15 +8,16 @@ import FlightTable from './FlightTable'
 export default function Dashboard() {
   const navigate = useNavigate()
 
-  const [statsQuery, recentQuery] = useQueries({
+  const [statsQuery, recentQuery, batteriesQuery] = useQueries({
     queries: [
       { queryKey: statsKeys.overview, queryFn: statsApi.getStats },
       { queryKey: statsKeys.recent, queryFn: statsApi.getRecent },
+      { queryKey: batteryKeys.all, queryFn: batteryApi.getAll },
     ],
   })
 
-  const isPending = [statsQuery, recentQuery].some((q) => q.isPending)
-  const error = [statsQuery, recentQuery].find((q) => q.error)?.error
+  const isPending = [statsQuery, recentQuery, batteriesQuery].some((q) => q.isPending)
+  const error = [statsQuery, recentQuery, batteriesQuery].find((q) => q.error)?.error
 
   if (isPending)
     return <p className="py-12 text-center text-muted-foreground">Loading dashboard…</p>
@@ -88,6 +89,49 @@ export default function Dashboard() {
           </CardContent>
         </Card>
       )}
+
+      {/* Most-used batteries (server sorts most-used first) */}
+      {(() => {
+        const topBatteries = (batteriesQuery.data ?? [])
+          .filter((battery) => battery.usage)
+          .slice(0, 5)
+        if (topBatteries.length === 0) return null
+        return (
+          <Card className="mb-4">
+            <CardHeader className="pb-2 pt-4">
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+                  Most-used Batteries (Top 5)
+                </CardTitle>
+                <span
+                  className="text-xs text-brand-sky hover:underline cursor-pointer"
+                  onClick={() => navigate('/batteries')}
+                >
+                  View All
+                </span>
+              </div>
+            </CardHeader>
+            <CardContent className="pb-4 flex flex-col gap-2">
+              {topBatteries.map((battery, i) => (
+                <div key={battery.id} className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <span className="text-xs text-muted-foreground w-4 text-right">{i + 1}</span>
+                    <span
+                      className="text-sm font-medium text-brand-sky hover:underline cursor-pointer"
+                      onClick={() => navigate(`/batteries/${battery.id}`)}
+                    >
+                      {battery.name}
+                    </span>
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    {battery.usage?.flightCount} flights
+                  </span>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+        )
+      })()}
 
       {/* Recent Flights */}
       <Card className="overflow-hidden">

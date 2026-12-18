@@ -15,6 +15,7 @@ export class PrismaFlightRepository implements FlightRepository {
     const where: Prisma.FlightWhereInput = {}
 
     if (filters.modelId) where.modelId = filters.modelId
+    if (filters.batteryId) where.batteryId = filters.batteryId
 
     if (filters.startDate || filters.endDate) {
       where.date = {}

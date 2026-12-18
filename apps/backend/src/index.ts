@@ -9,6 +9,7 @@ import stats from './stats/stats.routes'
 import maintenance from './maintenance/maintenance.routes'
 import imports from './import/import.routes'
 import { markStaleImportsFailed } from './import/import.service'
+import batteries from './battery/battery.routes'
 
 const app = new Hono()
   .use('*', logger())
@@ -30,6 +31,7 @@ const app = new Hono()
   .route('/api/stats', stats)
   .route('/api/maintenance', maintenance)
   .route('/api/imports', imports)
+  .route('/api/batteries', batteries)
 
 export type AppType = typeof app
 

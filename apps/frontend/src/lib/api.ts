@@ -95,6 +95,22 @@ export const flightApi = {
   },
 }
 
+// Battery API
+export const batteryApi = {
+  getAll: async () => {
+    const res = await client.api.batteries.$get()
+    return res.json()
+  },
+  getById: async (id: number) => {
+    const res = await client.api.batteries[':id'].$get({ param: { id: String(id) } })
+    const body = await res.json()
+    if ('error' in body) throw new Error(body.error)
+    return body
+  },
+}
+
+export type BatteryRow = Awaited<ReturnType<typeof batteryApi.getAll>>[number]
+
 // Stats API
 export const statsApi = {
   getStats: async () => {
@@ -210,6 +226,11 @@ export const flightKeys = {
   all: (params?: FlightQueryInput) => ['flights', params ?? {}] as const,
   detail: (id: number) => ['flights', id] as const,
   telemetry: (id: number) => ['flights', id, 'telemetry'] as const,
+}
+
+export const batteryKeys = {
+  all: ['batteries'] as const,
+  detail: (id: number) => ['batteries', id] as const,
 }
 
 export const statsKeys = {
