@@ -7,8 +7,11 @@ import {
   FlightFilters,
 } from './flight.types'
 import { FlightNotFoundError } from './flight.errors'
+import { detectCells } from '../shared/telemetry-metrics'
 import { ModelRepository } from '../model/model.repository'
 import { ModelNotFoundError } from '../model/model.errors'
+
+export type FlightWithDetectedCells = FlightWithModel & { cellsDetected: number | null }
 
 export class FlightService {
   constructor(
@@ -24,10 +27,11 @@ export class FlightService {
     return { flights, total, page: pagination.page, limit: pagination.limit }
   }
 
-  async getById(id: number): Promise<FlightWithModel> {
+  async getById(id: number): Promise<FlightWithDetectedCells> {
     const flight = await this.flights.findById(id)
     if (!flight) throw new FlightNotFoundError(id)
-    return flight
+    const telemetry = await this.flights.findTelemetryByFlightId(id)
+    return { ...flight, cellsDetected: detectCells(telemetry) }
   }
 
   async logFlight(input: CreateFlightInput): Promise<Flight> {
