@@ -7,6 +7,12 @@ import type {
   ParsedModel,
   ParsedTelemetryPoint,
 } from '../import.types'
+import type { ProgressReporter } from '../import.progress'
+import {
+  countSpinSeconds,
+  isContinuationFlight,
+  summarizeTelemetry,
+} from '../../shared/telemetry-metrics'
 
 // EdgeTX radio telemetry log import parser — edgetx
 //
@@ -36,10 +42,6 @@ import type {
 
 const FILENAME_RE = /^(.+)-\d{4}-\d{2}-\d{2}-\d{6}\.csv$/i
 
-// A per-second sample counts as "flying" when headspeed exceeds this (rpm) ...
-const SPIN_RPM_MIN = 100
-// ... or when ESC current draw exceeds this (A).
-const SPIN_CURRENT_MIN = 2
 // Minimum spinning time for an ESC-telemetry flight (seconds).
 const MIN_FLIGHT_SECONDS = 5
 // Minimum session span for a flight with no usable ESC telemetry (seconds).
@@ -125,9 +127,7 @@ export function parseEdgetxFile(filename: string, content: string): ParsedFlight
 
   if (telemetry.length === 0) return null
 
-  const spinSeconds = telemetry.filter(
-    (p) => p.headspeed > SPIN_RPM_MIN || p.current > SPIN_CURRENT_MIN,
-  ).length
+  const spinSeconds = countSpinSeconds(telemetry)
   const spanSeconds = Math.round(
     (telemetry[telemetry.length - 1].timestamp.getTime() - telemetry[0].timestamp.getTime()) / 1000,
   )
@@ -143,32 +143,87 @@ export function parseEdgetxFile(filename: string, content: string): ParsedFlight
   }
 
   if (escBased) {
-    const positiveVoltages = telemetry.map((p) => p.voltage).filter((v) => v > 0)
-    if (positiveVoltages.length > 0) flight.minVoltage = Math.min(...positiveVoltages)
-    if (currentIdx !== undefined) {
-      flight.maxCurrent = Math.max(...telemetry.map((p) => p.current))
-      if (positiveVoltages.length > 0) {
-        flight.maxPower =
-          Math.round(Math.max(...telemetry.map((p) => p.current * p.voltage)) * 100) / 100
-      }
+    const summary = summarizeTelemetry(telemetry)
+    if (summary.minVoltage !== null) flight.minVoltage = summary.minVoltage
+    if (currentIdx !== undefined && summary.maxCurrent !== null) {
+      flight.maxCurrent = summary.maxCurrent
+      if (summary.maxPower !== null) flight.maxPower = summary.maxPower
     }
-    if (rpmIdx !== undefined) flight.maxRPM = Math.max(...telemetry.map((p) => p.headspeed))
-    if (chargeIdx !== undefined) flight.chargeUsed = telemetry[telemetry.length - 1].chargeUsed
+    if (rpmIdx !== undefined && summary.maxRPM !== null) flight.maxRPM = summary.maxRPM
+    if (chargeIdx !== undefined && summary.chargeUsed !== null) {
+      flight.chargeUsed = summary.chargeUsed
+    }
   }
 
   return flight
 }
 
-export function parseEdgetxDir(rawDataPath: string): ParsedImport {
-  const files = fs.readdirSync(rawDataPath).filter((f) => /\.csv$/i.test(f))
+const lastPoint = (f: ParsedFlight): ParsedTelemetryPoint => f.telemetry[f.telemetry.length - 1]
 
-  const flights: ParsedFlight[] = []
-  for (const file of files) {
-    const content = fs.readFileSync(path.join(rawDataPath, file), 'utf8')
-    const flight = parseEdgetxFile(file, content)
-    if (flight) flights.push(flight)
+// Would `next` be a continuation of `prev` — the same battery, flown again after a
+// brief motor-off pause rather than a fresh flight?
+function isContinuationLog(prev: ParsedFlight, next: ParsedFlight): boolean {
+  if (prev.modelName !== next.modelName) return false
+  if (prev.telemetry.length === 0 || next.telemetry.length === 0) return false
+
+  return isContinuationFlight(
+    { endMs: lastPoint(prev).timestamp.getTime(), chargeUsed: prev.chargeUsed ?? null },
+    { startMs: next.telemetry[0].timestamp.getTime(), chargeUsed: next.telemetry[0].chargeUsed },
+  )
+}
+
+function mergeTwoFlights(prev: ParsedFlight, next: ParsedFlight): ParsedFlight {
+  const telemetry = [...prev.telemetry, ...next.telemetry]
+  const merged: ParsedFlight = {
+    date: prev.date,
+    duration: countSpinSeconds(telemetry),
+    modelName: prev.modelName,
+    telemetry,
+    batteryName: prev.batteryName ?? next.batteryName,
   }
+  const summary = summarizeTelemetry(telemetry)
+  if (prev.minVoltage !== undefined || next.minVoltage !== undefined) {
+    if (summary.minVoltage !== null) merged.minVoltage = summary.minVoltage
+  }
+  if (prev.maxCurrent !== undefined || next.maxCurrent !== undefined) {
+    if (summary.maxCurrent !== null) merged.maxCurrent = summary.maxCurrent
+    if (summary.maxPower !== null) merged.maxPower = summary.maxPower
+  }
+  if (prev.maxRPM !== undefined || next.maxRPM !== undefined) {
+    if (summary.maxRPM !== null) merged.maxRPM = summary.maxRPM
+  }
+  if (prev.chargeUsed !== undefined || next.chargeUsed !== undefined) {
+    if (summary.chargeUsed !== null) merged.chargeUsed = summary.chargeUsed
+  }
+  return merged
+}
 
+// Fold consecutive continuation logs (see MERGE_MAX_GAP_SECONDS) into single
+// flights. Flights are sorted by start time first.
+export function mergeContinuationLogs(flights: ParsedFlight[]): {
+  flights: ParsedFlight[]
+  mergedCount: number
+} {
+  const sorted = [...flights].sort((a, b) => a.date.getTime() - b.date.getTime())
+  const result: ParsedFlight[] = []
+  let mergedCount = 0
+  for (const flight of sorted) {
+    const prev = result[result.length - 1]
+    if (prev && isContinuationLog(prev, flight)) {
+      result[result.length - 1] = mergeTwoFlights(prev, flight)
+      mergedCount++
+    } else {
+      result.push(flight)
+    }
+  }
+  return { flights: result, mergedCount }
+}
+
+function listCsvFiles(rawDataPath: string): string[] {
+  return fs.readdirSync(rawDataPath).filter((f) => /\.csv$/i.test(f))
+}
+
+function buildImport(flights: ParsedFlight[]): ParsedImport {
   const models: ParsedModel[] = Array.from(new Set(flights.map((f) => f.modelName))).map(
     (name) => ({
       name,
@@ -177,8 +232,54 @@ export function parseEdgetxDir(rawDataPath: string): ParsedImport {
   return { models, flights, batteries: [] }
 }
 
+export function parseEdgetxDir(rawDataPath: string): ParsedImport & { skippedFiles: number } {
+  const flights: ParsedFlight[] = []
+  let skippedFiles = 0
+  for (const file of listCsvFiles(rawDataPath)) {
+    const content = fs.readFileSync(path.join(rawDataPath, file), 'utf8')
+    const flight = parseEdgetxFile(file, content)
+    if (flight) flights.push(flight)
+    else skippedFiles++
+  }
+  const { flights: merged } = mergeContinuationLogs(flights)
+  return { ...buildImport(merged), skippedFiles }
+}
+
 export const edgetxParser: ImportParser<Record<string, never>> = {
-  async parse(rawDataPath: string): Promise<ParsedImport> {
-    return parseEdgetxDir(rawDataPath)
+  async parse(
+    rawDataPath: string,
+    _options: Record<string, never>,
+    onProgress?: ProgressReporter,
+  ): Promise<ParsedImport> {
+    const files = listCsvFiles(rawDataPath)
+    const flights: ParsedFlight[] = []
+    let skippedFiles = 0
+
+    for (let i = 0; i < files.length; i++) {
+      await onProgress?.report({
+        phase: 'parse',
+        processed: i + 1,
+        total: files.length,
+        message: `Reading ${files[i]}`,
+      })
+      const content = fs.readFileSync(path.join(rawDataPath, files[i]), 'utf8')
+      const flight = parseEdgetxFile(files[i], content)
+      if (flight) flights.push(flight)
+      else skippedFiles++
+    }
+
+    if (skippedFiles > 0) {
+      await onProgress?.warn(
+        `${skippedFiles} file${skippedFiles === 1 ? '' : 's'} skipped: not an EdgeTX log or no usable flight`,
+      )
+    }
+
+    const { flights: merged, mergedCount } = mergeContinuationLogs(flights)
+    if (mergedCount > 0) {
+      await onProgress?.warn(
+        `${mergedCount} continuation log${mergedCount === 1 ? '' : 's'} merged into the preceding flight (motor restart on the same battery)`,
+      )
+    }
+    return buildImport(merged)
   },
 }
