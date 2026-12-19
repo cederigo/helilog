@@ -1,0 +1,28 @@
+[package]
+name = "helilog-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+# Pinned to a known-good `dev` revision; update together with `.rune-pin.json`.
+rune = { git = "https://github.com/anomalyco/rune", rev = "17be09df2af486676d14bf7e121fe639dd05652b" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "multipart"] }
+# Local-time rendering of backend ISO timestamps; `clock` gives `Local` without OpenSSL/time 0.3.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "rune-inspect": {
+        "type": "local",
+        "command": [
+          "/home/cederigo/.cargo/bin/rune",
+          "inspect",
+          "--socket",
+          "/tmp/rune-helilog-inspect.sock",
+          "mcp"
+        ]
+      }
+    }
+  }
+}

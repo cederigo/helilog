@@ -103,6 +103,25 @@ docker build -f apps/frontend/Dockerfile .
 docker-compose up  # Uses both
 ```
 
+## Desktop app (Rune visual loop)
+
+`desktop/` is a Rune (GPU-rendered Rust UI) client for the same backend. Its UI is
+inspectable headlessly, no window or display server needed:
+
+- **One-shot:** `desktop/snap.sh` — builds + renders an offscreen PNG (~5 s;
+  `--realtime` lets backend data load first). Extra Rune tooling flags pass through
+  (`--tree`, `--theme light`, `--script`, ...). Env overrides: `OUT`, `AT`, `SIZE`,
+  `SCALE`, `THEME`.
+- **Iteration loop:** `rune dev --no-interactive -- --realtime --inspect-socket
+  /tmp/rune-helilog-inspect.sock` — dx hot-patches `src/view.rs` fn-body edits in place
+  (~0.8 s, no rebuild); recapture pixels with the `rune-inspect` MCP tools
+  (`rune_snap`, `rune_tree`, `rune_input`, ...) or
+  `rune inspect --socket ... snap out.png`.
+- **Web UI for comparison:** `pnpm dev` in `apps/frontend`, screenshot via the in-app
+  browser.
+
+Details and caveats (dx relaunch fallback, `--snap-on-patch` gaps): `desktop/README.md`.
+
 ## OpenSpec
 
 The `openspec/` directory contains a spec-driven development workflow. Changes go through proposal → design → specs → implementation phases. Archived completed changes live in `openspec/changes/archive/`.
