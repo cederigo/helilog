@@ -1,7 +1,7 @@
 //! Display formatting, mirroring `apps/frontend/src/lib/format.ts` so the native app
 //! reads like the web UI.
 
-use chrono::{DateTime, Local};
+use chrono::{Local, NaiveDateTime, TimeZone};
 
 /// `formatDuration`: seconds → `"Xm Ys"`.
 pub fn duration(seconds: i64) -> String {
@@ -29,13 +29,13 @@ pub fn avg_duration_minutes(seconds: f64) -> String {
     format!("{:.1} min", seconds / 60.0)
 }
 
-/// Backend ISO timestamps (`2025-06-01T12:34:56.000Z`) → local `"DD.MM.YYYY, HH:MM:SS"`,
-/// matching the web's `de-CH` `toLocaleString`. Falls back to the raw string if unparseable.
-pub fn timestamp(iso: &str) -> String {
-    match DateTime::parse_from_rfc3339(iso) {
-        Ok(dt) => dt.with_timezone(&Local).format("%d.%m.%Y, %H:%M:%S").to_string(),
-        Err(_) => iso.to_owned(),
-    }
+/// Stored UTC naive timestamps (the db layer's `NaiveDateTime` columns) → local
+/// `"DD.MM.YYYY, HH:MM:SS"`, matching the web's `de-CH` `toLocaleString`.
+pub fn timestamp(value: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&value)
+        .format("%d.%m.%Y, %H:%M:%S")
+        .to_string()
 }
 
 /// `formatOptional(maxRPM, v => v.toLocaleString() + " rpm")` — comma thousands, `"5,918 rpm"`.

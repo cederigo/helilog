@@ -6,7 +6,7 @@
 
 use rune::{Cx, El, ScrollSpec, col, el, row, text};
 
-use crate::api::Flight;
+use crate::db::flights::Flight;
 use crate::format;
 use crate::state::{DashboardData, DashboardLoad, Route, State};
 use crate::ui::button::{Variant, button};
@@ -137,7 +137,7 @@ fn dashboard_ready(data: &DashboardData, p: &Palette) -> El {
         );
     }
 
-    // Server sorts most-used first; unused packs (usage == null) are skipped, like the web.
+    // The db sorts most-used first; unused packs (usage == None) are skipped, like the web.
     let top_batteries: Vec<_> = data
         .batteries
         .iter()
@@ -155,8 +155,8 @@ fn dashboard_ready(data: &DashboardData, p: &Palette) -> El {
                     .enumerate()
                     .map(|(i, battery)| {
                         let flights = battery.usage.as_ref().map_or(0, |usage| usage.flight_count);
-                        ranked_row(p, i + 1, &battery.name, flights, Route::Batteries)
-                            .key(format!("battery-{}", battery.id))
+                        ranked_row(p, i + 1, &battery.battery.name, flights, Route::Batteries)
+                            .key(format!("battery-{}", battery.battery.id))
                     })
                     .collect(),
             )

@@ -3,7 +3,7 @@
 
 use rune::{Color, El, col, el, row, text};
 
-use crate::api::Flight;
+use crate::db::flights::Flight;
 use crate::format;
 
 use super::theme::{BODY_MEDIUM, NUMBER, Palette, TABLE_HEAD};
@@ -54,7 +54,7 @@ fn data_row(p: &Palette, flight: &Flight) -> El {
         .w_full()
         .fill(Color::TRANSPARENT)
         .hover_fill(p.row_hover)
-        .child(cell(Some(COL_DATE), numeric(p, format::timestamp(&flight.date))))
+        .child(cell(Some(COL_DATE), numeric(p, format::timestamp(flight.date))))
         .child(cell(None, text(&flight.model.name).font(BODY_MEDIUM).color(p.sky)))
         .child(cell(Some(COL_DURATION), numeric(p, format::duration(flight.duration))))
         .child(cell(Some(COL_RPM), muted_numeric(p, format::rpm(flight.max_rpm))))

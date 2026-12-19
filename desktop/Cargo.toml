@@ -15,6 +15,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# Local SQLite ownership: the desktop app reads its own db file instead of the
+# backend HTTP API. The `sqlite` feature compiles the bundled libsqlite3 (no system
+# sqlite needed); `chrono` maps DATETIME columns to `NaiveDateTime`.
+diesel = { version = "2.4", default-features = false, features = ["sqlite", "chrono"] }
+diesel_migrations = { version = "2.4", features = ["sqlite"] }
 
 [profile.rune-hot]
 inherits = "dev"

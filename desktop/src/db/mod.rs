@@ -1,0 +1,141 @@
+//! Local SQLite database layer — the desktop app owns its own database file
+//! (`<config dir>/helilog.db` by default) instead of going through the backend HTTP
+//! API, so the app can eventually stand alone.
+//!
+//! Layout:
+//! - `migrations/` — Diesel migration scripts, embedded via [`embed_migrations!`].
+//!   `20261219000000_init` carries the complete schema; rows written through Diesel
+//!   store datetimes in its native SQLite format (`YYYY-MM-DD HH:MM:SS`), which
+//!   compares and orders correctly as raw text.
+//! - `schema.rs` — typed table definitions, generated from the schema with
+//!   `cargo run --bin xtask -- schema` (see `src/bin/xtask.rs`).
+//! - one submodule per domain (`stats`, `flights`, `batteries`, …), each exposing plain
+//!   functions that take `&mut SqliteConnection` and return typed view structs with
+//!   `chrono::NaiveDateTime` fields. The view layer never sees Diesel types.
+//!
+//! This is the pattern to replicate for every backend endpoint: port the query and the
+//! service-layer arithmetic into a domain submodule, return a small owned struct, and
+//! call it from the state layer inside its latest-wins background closure.
+//!
+//! Connections: one fresh connection per request (WAL mode, so readers never block the
+//! writer); migrations run once at startup via [`open`]. No pool needed at this scale.
+
+pub mod batteries;
+pub mod flights;
+pub mod models;
+pub mod schema;
+pub mod stats;
+
+#[cfg(test)]
+pub mod testutil;
+
+use std::fmt::{self, Display};
+use std::path::Path;
+
+use diesel::connection::SimpleConnection;
+use diesel::prelude::*;
+use diesel::sqlite::SqliteConnection;
+use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+
+/// Embedded migration scripts; see `migrations/`.
+pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("src/db/migrations");
+
+/// A database-layer failure (connection, migration, or query).
+#[derive(Debug)]
+pub struct DbError(pub String);
+
+impl Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl From<diesel::result::Error> for DbError {
+    fn from(err: diesel::result::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+impl From<diesel::result::ConnectionError> for DbError {
+    fn from(err: diesel::result::ConnectionError) -> Self {
+        Self(err.to_string())
+    }
+}
+
+/// Migration harness methods return `diesel::migration::Result`, a boxed error.
+impl From<Box<dyn std::error::Error + Send + Sync>> for DbError {
+    fn from(err: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self(err.to_string())
+    }
+}
+
+/// Open a connection to the database at `path`, setting the connection pragmas.
+///
+/// Does **not** run migrations — use [`open`] for that (once, at startup).
+pub fn connect(path: &Path) -> Result<SqliteConnection, DbError> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| DbError(format!("database path is not valid UTF-8: {}", path.display())))?;
+    let mut conn = SqliteConnection::establish(path)?;
+    // WAL: dashboard reads never block a concurrent writer. Foreign keys on so
+    // future writes enforce them.
+    conn.batch_execute(
+        "PRAGMA journal_mode = WAL; \
+         PRAGMA foreign_keys = ON; \
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(conn)
+}
+
+/// Open the database and apply any pending migrations. Call once at startup; the
+/// per-request [`connect`] handles then need no migration work.
+///
+/// Creates the parent directory if needed, so a fresh `<config dir>/helilog.db`
+/// just works.
+pub fn open(path: &Path) -> Result<SqliteConnection, DbError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            DbError(format!(
+                "cannot create database directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut conn = connect(path)?;
+    conn.run_pending_migrations(MIGRATIONS)?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::schema::flight;
+    use crate::db::testutil::TempDb;
+
+    /// [`open`] is idempotent: migrating an already-migrated db changes nothing.
+    #[test]
+    fn open_is_idempotent() {
+        let db = TempDb::new("idempotent");
+        let mut conn = open(db.path()).expect("open migrated db");
+        // Still usable and still consistent.
+        let count: i64 = flight::table.count().get_result::<i64>(&mut conn).expect("count");
+        assert_eq!(count, 0);
+    }
+
+    /// [`open`] creates missing parent directories (fresh config dir on first run).
+    #[test]
+    fn open_creates_missing_parent_dir() {
+        let db = TempDb::empty("open-mkdir");
+        let nested = db
+            .path()
+            .parent()
+            .expect("temp dir")
+            .join("nested")
+            .join("helilog.db");
+        let mut conn = open(&nested).expect("open creates parents");
+        let count: i64 = flight::table.count().get_result::<i64>(&mut conn).expect("count");
+        assert_eq!(count, 0);
+    }
+}

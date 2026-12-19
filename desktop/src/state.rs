@@ -1,17 +1,22 @@
 //! App state, navigation, and latest-wins background request plumbing.
 //!
 //! Async pattern: views call [`State::request_*`] helpers, which hand a blocking closure
-//! (e.g. a `reqwest::blocking` call) to [`rune::Latest`]; it runs on the shared worker pool.
-//! [`poll`] drains finished answers each frame and applies the newest one only.
+//! to [`rune::Latest`]; it runs on the shared worker pool. [`poll`] drains finished
+//! answers each frame and applies the newest one only.
 //!
 //! Each independent data source gets its own `Latest` slot: latest-wins is per slot, so
 //! sharing one slot between the dashboard and the connection test would silently drop
 //! whichever answer was overtaken.
+//!
+//! Data sources: the dashboard reads the app's own SQLite db (see [`crate::db`]) — one
+//! fresh connection per request, WAL mode so readers never block a writer. The HTTP
+//! client ([`crate::api::Api`]) survives only for the Settings connection smoke test.
 
 use rune::{Latest, Tx};
 
-use crate::api::{Api, Battery, DashboardStats, Flight};
+use crate::api::Api;
 use crate::config::Config;
+use crate::db::{self, batteries, flights, stats};
 
 /// Top-level screens of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -42,10 +47,10 @@ impl Route {
 /// single `Latest` slot stays consistent (stats, recent flights, and batteries all
 /// describe the same moment).
 pub struct DashboardData {
-    pub stats: DashboardStats,
-    pub recent_flights: Vec<Flight>,
-    /// Most-used first; the server sorts, so the screen just takes the head.
-    pub batteries: Vec<Battery>,
+    pub stats: stats::DashboardStats,
+    pub recent_flights: Vec<flights::Flight>,
+    /// Most-used first; the db sorts, so the screen just takes the head.
+    pub batteries: Vec<batteries::BatteryWithUsage>,
 }
 
 /// Load state of the dashboard screen.
@@ -123,21 +128,20 @@ impl State {
         }
     }
 
-    /// (Re)fetch everything the dashboard screen shows.
+    /// (Re)fetch everything the dashboard screen shows from the local db.
     pub fn refresh_dashboard(&mut self) {
-        let api = match self.ensure_api() {
-            Ok(api) => api,
-            Err(err) => {
-                self.dashboard = DashboardLoad::Error(err);
-                return;
-            }
-        };
+        let db_path = self.config.db_path.clone();
         self.dashboard = DashboardLoad::Loading;
         self.dashboard_latest.request((), move |_| {
             let outcome = (|| -> Result<DashboardData, String> {
-                let stats = api.stats().map_err(|err| err.to_string())?;
-                let recent_flights = api.recent_flights().map_err(|err| err.to_string())?;
-                let batteries = api.list_batteries().map_err(|err| err.to_string())?;
+                // Fresh connection per request (WAL: reads never block a writer);
+                // migrations ran once at startup, so no migration work here.
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                let stats = stats::dashboard_stats(&mut conn).map_err(|err| err.to_string())?;
+                let recent_flights =
+                    flights::find_recent(&mut conn).map_err(|err| err.to_string())?;
+                let batteries =
+                    batteries::find_all_with_usage(&mut conn).map_err(|err| err.to_string())?;
                 Ok(DashboardData { stats, recent_flights, batteries })
             })();
             FetchOutcome::Dashboard(outcome)
