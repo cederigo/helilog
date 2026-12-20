@@ -392,11 +392,12 @@ fn history_actions(
     let id = record.id;
     let is_vbar = record.format == service::FORMAT_VBAR;
 
-    // Re-running an import ("Start again" / "Re-import") occupies the work slot.
-    let can_restart = !s.pipeline_busy;
+    // Multiple imports may run in parallel; only guard this specific row.
+    let can_restart = !s.is_import_running(id);
     // Deleting occupies the delete slot (its own slot: a delete never
     // supersedes other landings).
-    let can_delete = !s.delete_busy && record.status != ImportStatus::Running;
+    let can_delete =
+        !s.delete_busy && record.status != ImportStatus::Running && !s.is_import_running(id);
 
     if s.pending_delete == Some(id) {
         // The web uses `window.confirm('Delete this import and all flights it

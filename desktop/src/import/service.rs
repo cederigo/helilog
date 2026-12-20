@@ -23,8 +23,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
@@ -77,6 +78,46 @@ fn fail_row(db_path: &Path, import_id: i64, err: &ImportError) {
     }
 }
 
+/// Process-wide lock serializing multi-table import DB mutations (model/battery
+/// resolution, flight deduplication/inserts, and linked-entity cleanup/deletion)
+/// while slow downloads and CSV parsing run fully in parallel.
+static PERSIST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_persist() -> MutexGuard<'static, ()> {
+    PERSIST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Acquire [`PERSIST_LOCK`] while honoring cooperative cancellation and surfacing
+/// a live status line when another import is currently saving.
+fn lock_persist_cancellable(
+    reporter: &mut ProgressReporter,
+) -> Result<MutexGuard<'static, ()>, ImportError> {
+    let mut waited = false;
+    loop {
+        if reporter.is_cancelled() {
+            return Err(ImportError::Cancelled);
+        }
+        match PERSIST_LOCK.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if !waited {
+                    reporter.report(
+                        "persist",
+                        "Waiting for another import to finish saving…",
+                        0,
+                        0,
+                    )?;
+                    waited = true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
 /// Parse + persist for one format, finishing or failing the row through `reporter`.
 fn parse_and_persist(
     reporter: &mut ProgressReporter,
@@ -98,6 +139,7 @@ fn parse_and_persist(
             )))
         }
     };
+    let _persist_guard = lock_persist_cancellable(reporter)?;
     persist_parsed_import(reporter, reporter.import_id(), &parsed)?;
     Ok(())
 }
@@ -284,9 +326,11 @@ pub fn reimport(
         eprintln!("HeliLog: cannot reset import {import_id} for re-import: {err}");
         return Err(ImportError::Db(err));
     }
-    if let Err(err) = db::imports::delete_linked_entities(&mut conn, import_id)
-        .map_err(ImportError::Db)
-    {
+    let delete_result = {
+        let _persist_guard = lock_persist();
+        db::imports::delete_linked_entities(&mut conn, import_id).map_err(ImportError::Db)
+    };
+    if let Err(err) = delete_result {
         // The row is `running`, so the failure write applies; surface it and
         // stop before the pipeline.
         eprintln!("HeliLog: re-import {import_id} failed while deleting linked entities: {err}");
@@ -305,7 +349,9 @@ pub fn delete_import(config: &Config, import_id: i64) -> Result<(), ImportError>
     let mut conn = db::connect(&config.db_path)?;
     let record = db::imports::find(&mut conn, import_id)?
         .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
+    let _persist_guard = lock_persist();
     db::imports::delete(&mut conn, import_id)?;
+    drop(_persist_guard);
     drop(conn);
 
     if !record.raw_data_path.is_empty() {
@@ -531,5 +577,53 @@ mod tests {
         let total_flights: i64 = flight::table.count().get_result(&mut conn).expect("count flights");
         assert_eq!(total_models, 1);
         assert_eq!(total_flights, 1);
+    }
+
+    /// Two EdgeTX pipelines running concurrently on overlapping models must both
+    /// succeed without SQLite lock errors or duplicate models/flights.
+    #[test]
+    fn parallel_edgetx_pipelines_serialize_persist_without_duplicates() {
+        let ws = TestWorkspace::new("parallel-edgetx");
+
+        let imp1 = start_edge_tx_import(
+            &ws.config,
+            &[
+                edgetx_fixture("Merge Heli-2026-09-05-105941.csv"),
+                edgetx_fixture("Oxy5-2026-08-15-142457.csv"),
+            ],
+        )
+        .expect("start imp1");
+        let imp2 = start_edge_tx_import(
+            &ws.config,
+            &[
+                edgetx_fixture("Merge Heli-2026-09-05-110124.csv"),
+                edgetx_fixture("Logo700-2026-08-29-152349.csv"),
+            ],
+        )
+        .expect("start imp2");
+
+        let cfg1 = ws.config.clone();
+        let cfg2 = ws.config.clone();
+        let h1 = std::thread::spawn(move || {
+            run_edge_tx_pipeline(&cfg1, imp1, Arc::new(AtomicBool::new(false)), None)
+        });
+        let h2 = std::thread::spawn(move || {
+            run_edge_tx_pipeline(&cfg2, imp2, Arc::new(AtomicBool::new(false)), None)
+        });
+
+        h1.join().expect("thread 1").expect("imp1 succeeds");
+        h2.join().expect("thread 2").expect("imp2 succeeds");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect");
+        let rec1 = db::imports::find(&mut conn, imp1).expect("find 1").expect("row 1");
+        let rec2 = db::imports::find(&mut conn, imp2).expect("find 2").expect("row 2");
+        assert_eq!(rec1.status, ImportStatus::Complete);
+        assert_eq!(rec2.status, ImportStatus::Complete);
+
+        // `Merge Heli` is shared across both imports and must only be created once.
+        let total_models: i64 = model::table.count().get_result(&mut conn).expect("count models");
+        let total_flights: i64 = flight::table.count().get_result(&mut conn).expect("count flights");
+        assert_eq!(total_models, 3);
+        assert_eq!(total_flights, 4);
     }
 }

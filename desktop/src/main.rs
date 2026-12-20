@@ -40,8 +40,6 @@ fn main() {
         s.flight_detail_latest.set_waker(waker.clone());
         s.flight_merge_latest.set_waker(waker.clone());
         s.import_action.set_waker(waker.clone());
-        s.import_pipeline.set_waker(waker.clone());
-        s.import_stop.set_waker(waker.clone());
         s.import_delete.set_waker(waker.clone());
         s.import_history_latest.set_waker(waker.clone());
         s.set_waker(waker);
