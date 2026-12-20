@@ -1,7 +1,7 @@
 //! Display formatting, mirroring `apps/frontend/src/lib/format.ts` so the native app
 //! reads like the web UI.
 
-use chrono::{Local, NaiveDateTime, TimeZone};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 
 /// `formatDuration`: seconds → `"Xm Ys"`.
 pub fn duration(seconds: i64) -> String {
@@ -44,6 +44,16 @@ pub fn date(value: NaiveDateTime) -> String {
         .from_utc_datetime(&value)
         .format("%d.%m.%Y")
         .to_string()
+}
+
+/// Local calendar date for activity tooltips and headings: `"Sun, 20 Dec 2026"`.
+pub fn naive_date_long(date: NaiveDate) -> String {
+    date.format("%a, %d %b %Y").to_string()
+}
+
+/// Daily streak readout: `"1 day"`, `"3 days"`, `"0 days"`.
+pub fn streak_days(days: i64) -> String {
+    format!("{days} {}", if days == 1 { "day" } else { "days" })
 }
 
 /// Optional maintenance interval in hours: `"20 h"`, `"12.5 h"`, or `"—"`.

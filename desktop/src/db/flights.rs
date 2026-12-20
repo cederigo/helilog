@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
@@ -173,6 +173,44 @@ fn map_flight_row(
         charge_used,
         model: ModelRef { id: model_id, name: model_name },
     }
+}
+
+/// All flights whose timestamp falls on the local calendar date `date`, newest first.
+pub fn find_by_local_date(conn: &mut SqliteConnection, date: NaiveDate) -> Result<Vec<Flight>, DbError> {
+    let start_utc = local_midnight_utc(date);
+    let end_utc = date.succ_opt().map(local_midnight_utc);
+
+    let mut query = flight::table
+        .inner_join(model::table.on(flight::model_id.eq(model::id)))
+        .into_boxed();
+    query = query.filter(flight::date.ge(start_utc));
+    if let Some(end) = end_utc {
+        query = query.filter(flight::date.lt(end));
+    }
+
+    let rows = query
+        .order_by((flight::date.desc(), flight::id.desc()))
+        .select((
+            flight::id,
+            flight::date,
+            flight::duration,
+            flight::max_power,
+            flight::max_rpm,
+            flight::charge_used,
+            model::id,
+            model::name,
+        ))
+        .load::<FlightRowTuple>(conn)?;
+
+    Ok(rows.into_iter().map(map_flight_row).collect())
+}
+
+fn local_midnight_utc(date: NaiveDate) -> NaiveDateTime {
+    let midnight = date.and_time(NaiveTime::MIN);
+    midnight
+        .and_local_timezone(Local)
+        .earliest()
+        .map_or(midnight, |dt| dt.naive_utc())
 }
 
 /// All flights belonging to a single model, newest first (for the Model Detail screen).
@@ -940,5 +978,38 @@ mod tests {
         // `find_by_model` returns only that model's flights, newest first.
         let oxy_flights = find_by_model(conn, 2).expect("oxy flights");
         assert_eq!(oxy_flights.iter().map(|f| f.id).collect::<Vec<_>>(), vec![14, 11]);
+    }
+
+    #[test]
+    fn find_by_local_date_scopes_to_single_local_day() {
+        let db = TempDb::new("flights-local-date");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Logo 700");
+
+        let target = NaiveDate::from_ymd_opt(2026, 6, 14).unwrap();
+        let prev = NaiveDate::from_ymd_opt(2026, 6, 13).unwrap();
+        let next = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        let start_utc = local_midnight_utc(target);
+        let end_utc = local_midnight_utc(next);
+
+        // Just before midnight (previous day) -> excluded.
+        insert_flight(conn, 1, 1, start_utc - chrono::TimeDelta::seconds(1), 200, None, None);
+        // Exact start of target day -> included.
+        insert_flight(conn, 1, 2, start_utc, 210, None, None);
+        // Mid-day on target day -> included.
+        insert_flight(conn, 1, 3, start_utc + chrono::TimeDelta::hours(10), 220, None, None);
+        // Exact midnight of next day -> excluded.
+        insert_flight(conn, 1, 4, end_utc, 230, None, None);
+
+        let found = find_by_local_date(conn, target).expect("target day");
+        assert_eq!(found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![3, 2]);
+
+        let prev_found = find_by_local_date(conn, prev).expect("prev day");
+        assert_eq!(prev_found.iter().map(|f| f.id).collect::<Vec<_>>(), vec![1]);
+
+        let empty = find_by_local_date(conn, NaiveDate::from_ymd_opt(2026, 6, 10).unwrap())
+            .expect("empty day");
+        assert!(empty.is_empty());
     }
 }

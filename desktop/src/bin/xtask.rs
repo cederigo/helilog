@@ -366,6 +366,44 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
                 )?;
             }
         }
+
+        // Additional deterministic historical sessions spread across the current and prior
+        // year (including a 6-day summer best streak and varied daily flight counts 1..=7)
+        // so the dashboard's Flight Activity heatmap, year pills, and daily streak card
+        // render richly in isolated visual runs without adding heavy telemetry rows.
+        let activity_sessions: &[(i64, usize)] = &[
+            (18, 2), (24, 4), (31, 1), (42, 3), (50, 5), (63, 2), (77, 6), (91, 3),
+            (110, 4), (124, 2), (140, 7), (141, 4), (142, 3), (143, 5), (144, 2), (145, 4),
+            (168, 3), (185, 5), (203, 2), (220, 6), (245, 1), (270, 4), (295, 2), (320, 3),
+            (380, 4), (410, 2), (455, 5), (490, 3), (530, 6), (575, 2),
+        ];
+        let fleet = [
+            (logo700, Some(pack_a), 330i64, 2200i64, 3920.0f64, 3380.0f64),
+            (logo550, Some(pack_b), 355i64, 2420i64, 2140.0f64, 2810.0f64),
+            (oxy3, Some(pack_c), 245i64, 3380i64, 880.0f64, 1140.0f64),
+        ];
+        for (idx, &(days_ago, count)) in activity_sessions.iter().enumerate() {
+            let day_base = now - TimeDelta::days(days_ago);
+            for slot in 0..count {
+                let (model_id, battery_id, duration, max_rpm, max_power, charge_used) =
+                    fleet[(idx + slot) % fleet.len()];
+                let flown_at = day_base - TimeDelta::minutes((slot as i64) * 18);
+                diesel::insert_into(flight::table)
+                    .values((
+                        flight::model_id.eq(model_id),
+                        flight::battery_id.eq(battery_id),
+                        flight::import_id.eq(Some(complete_id)),
+                        flight::date.eq(flown_at),
+                        flight::duration.eq(duration + ((slot as i64) * 7)),
+                        flight::max_rpm.eq(Some(max_rpm)),
+                        flight::max_power.eq(Some(max_power)),
+                        flight::charge_used.eq(Some(charge_used)),
+                        flight::created_at.eq(flown_at),
+                        flight::updated_at.eq(flown_at),
+                    ))
+                    .execute(conn)?;
+            }
+        }
         Ok(())
     })
 }

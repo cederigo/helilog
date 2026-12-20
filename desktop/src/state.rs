@@ -46,10 +46,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use chrono::{Datelike, Local, NaiveDate};
 use rune::{Latest, TextEdit, Tx, Waker};
 
 use crate::config::Config;
-use crate::db::{self, batteries, flights, models, stats};
+use crate::db::{self, flights, models, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::import::progress::{ImportProgressEvent, ProgressSink};
 use crate::import::service;
@@ -232,14 +233,55 @@ impl TelemetryChartState {
     }
 }
 
+/// Maximum number of year selector pills shown at once in the Flight Activity header.
+pub const MAX_VISIBLE_ACTIVITY_YEARS: usize = 5;
+
+/// Interactive state for the dashboard's GitHub-style flight activity heatmap.
+#[derive(Clone, Copy, Debug)]
+pub struct DashboardActivityState {
+    /// Currently displayed calendar year (`None` until the first dashboard snapshot lands).
+    pub selected_year: Option<i32>,
+    /// Paging offset into `ActivitySummary::available_years` when more than
+    /// [`MAX_VISIBLE_ACTIVITY_YEARS`] years exist.
+    pub year_page_offset: usize,
+    /// Calendar date currently hovered inside the heatmap canvas.
+    pub hover_date: Option<NaiveDate>,
+    /// Calendar date whose flights are shown below the heatmap (defaults to the latest active day).
+    pub selected_date: Option<NaiveDate>,
+    /// Last laid-out width of the heatmap canvas in points (updated via `on_layout`).
+    pub grid_width: f32,
+}
+
+impl Default for DashboardActivityState {
+    fn default() -> Self {
+        Self {
+            selected_year: None,
+            year_page_offset: 0,
+            hover_date: None,
+            selected_date: None,
+            grid_width: 820.0,
+        }
+    }
+}
+
+/// Load state for the flights belonging to the currently selected heatmap day.
+#[derive(Default)]
+pub enum DayFlightsLoad {
+    #[default]
+    Idle,
+    Loading(NaiveDate),
+    Ready(NaiveDate, Vec<flights::Flight>),
+    Error(String),
+}
+
 /// Everything the dashboard screen renders, bundled into one background request so a
-/// single `Latest` slot stays consistent (stats, recent flights, and batteries all
-/// describe the same moment).
+/// single `Latest` slot stays consistent.
 pub struct DashboardData {
     pub stats: stats::DashboardStats,
-    pub recent_flights: Vec<flights::Flight>,
-    /// Most-used first; the db sorts, so the screen just takes the head.
-    pub batteries: Vec<batteries::BatteryWithUsage>,
+    pub activity: stats::ActivitySummary,
+    /// Flights for the initially selected (or preserved) local calendar day,
+    /// preloaded alongside the summary so the table renders immediately on first paint.
+    pub initial_day_flights: Option<(NaiveDate, Vec<flights::Flight>)>,
 }
 
 /// Load state of the dashboard screen.
@@ -313,8 +355,12 @@ pub struct State {
     nav_history: Vec<Route>,
     pub config: Config,
     pub dashboard: DashboardLoad,
+    pub dashboard_activity: DashboardActivityState,
+    pub dashboard_day_flights: DayFlightsLoad,
     /// Dedicated slot for the dashboard fetch (latest-wins is per slot).
     pub dashboard_latest: Latest<Result<DashboardData, String>>,
+    /// Dedicated slot for loading the flights of a clicked heatmap day.
+    pub dashboard_day_flights_latest: Latest<(NaiveDate, Result<Vec<flights::Flight>, String>)>,
 
     // -- Flights list screen -------------------------------------------------
     pub flights_list: FlightsListLoad,
@@ -441,7 +487,10 @@ impl State {
             nav_history: Vec::new(),
             config,
             dashboard: DashboardLoad::default(),
+            dashboard_activity: DashboardActivityState::default(),
+            dashboard_day_flights: DayFlightsLoad::default(),
             dashboard_latest: Latest::default(),
+            dashboard_day_flights_latest: Latest::default(),
             flights_list: FlightsListLoad::default(),
             flights_search: TextEdit::default(),
             flights_applied_search: String::new(),
@@ -516,6 +565,7 @@ impl State {
     /// background refreshes never flash a loading placeholder.
     pub fn refresh_dashboard(&mut self) {
         let db_path = self.config.db_path.clone();
+        let preferred_date = self.dashboard_activity.selected_date;
         if !matches!(self.dashboard, DashboardLoad::Ready(_)) {
             self.dashboard = DashboardLoad::Loading;
         }
@@ -524,12 +574,146 @@ impl State {
             // migrations ran once at startup, so no migration work here.
             let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
             let stats = stats::dashboard_stats(&mut conn).map_err(|err| err.to_string())?;
-            let recent_flights =
-                flights::find_recent(&mut conn).map_err(|err| err.to_string())?;
-            let batteries =
-                batteries::find_all_with_usage(&mut conn).map_err(|err| err.to_string())?;
-            Ok(DashboardData { stats, recent_flights, batteries })
+            let activity = stats::flight_activity(&mut conn).map_err(|err| err.to_string())?;
+            let target_date = preferred_date
+                .filter(|date| activity.days.contains_key(date))
+                .or(activity.latest_active_date);
+            let initial_day_flights = match target_date {
+                Some(date) => {
+                    let day_flights = flights::find_by_local_date(&mut conn, date)
+                        .map_err(|err| err.to_string())?;
+                    Some((date, day_flights))
+                }
+                None => None,
+            };
+            Ok(DashboardData { stats, activity, initial_day_flights })
         });
+    }
+
+    /// Apply a finished dashboard fetch and synchronize the selected year/day defaults.
+    fn apply_dashboard(&mut self, result: Result<DashboardData, String>) -> bool {
+        match result {
+            Ok(data) => {
+                let years = &data.activity.available_years;
+                let max_offset = years.len().saturating_sub(MAX_VISIBLE_ACTIVITY_YEARS);
+                self.dashboard_activity.year_page_offset =
+                    self.dashboard_activity.year_page_offset.min(max_offset);
+
+                if let Some((date, day_flights)) = &data.initial_day_flights {
+                    let keep_existing_year = self
+                        .dashboard_activity
+                        .selected_year
+                        .is_some_and(|y| years.contains(&y) && y == date.year());
+                    if !keep_existing_year {
+                        self.dashboard_activity.selected_year = Some(date.year());
+                        self.dashboard_activity.year_page_offset = 0;
+                    }
+                    self.dashboard_activity.selected_date = Some(*date);
+                    self.dashboard_day_flights =
+                        DayFlightsLoad::Ready(*date, day_flights.clone());
+                } else {
+                    let fallback_year = years
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| Local::now().year());
+                    self.dashboard_activity.selected_year = Some(fallback_year);
+                    self.dashboard_activity.selected_date = None;
+                    self.dashboard_day_flights = DayFlightsLoad::Idle;
+                }
+
+                self.dashboard = DashboardLoad::Ready(data);
+            }
+            Err(err) => {
+                self.dashboard = DashboardLoad::Error(err);
+            }
+        }
+        true
+    }
+
+    /// Select a local calendar date in the dashboard heatmap and load its flights.
+    pub fn select_activity_day(&mut self, date: NaiveDate) {
+        self.dashboard_activity.selected_date = Some(date);
+        self.dashboard_activity.selected_year = Some(date.year());
+        self.refresh_day_flights(date);
+    }
+
+    /// Switch the dashboard heatmap to `year` and auto-select the most recent active day in it.
+    pub fn select_activity_year(&mut self, year: i32) {
+        self.dashboard_activity.selected_year = Some(year);
+        self.dashboard_activity.hover_date = None;
+        let latest_in_year = match &self.dashboard {
+            DashboardLoad::Ready(data) => data.activity.latest_active_date_in_year(year),
+            _ => None,
+        };
+        if let Some(date) = latest_in_year {
+            self.select_activity_day(date);
+        } else {
+            self.dashboard_activity.selected_date = None;
+            self.dashboard_day_flights = DayFlightsLoad::Idle;
+        }
+    }
+
+    /// Jump back to the globally most recent active day and its year.
+    pub fn select_latest_activity_day(&mut self) {
+        let latest = match &self.dashboard {
+            DashboardLoad::Ready(data) => data.activity.latest_active_date,
+            _ => None,
+        };
+        if let Some(date) = latest {
+            self.dashboard_activity.year_page_offset = 0;
+            self.dashboard_activity.hover_date = None;
+            self.select_activity_day(date);
+        }
+    }
+
+    /// Page the capped year-pill window older (`+1`) or newer (`-1`).
+    pub fn page_activity_years(&mut self, delta: isize) {
+        let year_count = match &self.dashboard {
+            DashboardLoad::Ready(data) => data.activity.available_years.len(),
+            _ => 0,
+        };
+        let max_offset = year_count.saturating_sub(MAX_VISIBLE_ACTIVITY_YEARS);
+        let next = if delta < 0 {
+            self.dashboard_activity
+                .year_page_offset
+                .saturating_sub(delta.unsigned_abs())
+        } else {
+            self.dashboard_activity
+                .year_page_offset
+                .saturating_add(delta as usize)
+        };
+        self.dashboard_activity.year_page_offset = next.min(max_offset);
+    }
+
+    /// Fetch the flights for a single local calendar day into [`State::dashboard_day_flights`].
+    /// Keeps existing `Ready` rows visible until the new day lands so clicking cells or
+    /// switching years never flashes a loading placeholder.
+    pub fn refresh_day_flights(&mut self, date: NaiveDate) {
+        let db_path = self.config.db_path.clone();
+        if !matches!(self.dashboard_day_flights, DayFlightsLoad::Ready(_, _)) {
+            self.dashboard_day_flights = DayFlightsLoad::Loading(date);
+        }
+        self.dashboard_day_flights_latest.request(date, move |day| {
+            let outcome = (|| -> Result<Vec<flights::Flight>, String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                flights::find_by_local_date(&mut conn, day).map_err(|err| err.to_string())
+            })();
+            (day, outcome)
+        });
+    }
+
+    fn apply_day_flights(
+        &mut self,
+        (date, result): (NaiveDate, Result<Vec<flights::Flight>, String>),
+    ) -> bool {
+        if self.dashboard_activity.selected_date != Some(date) {
+            return false;
+        }
+        self.dashboard_day_flights = match result {
+            Ok(day_flights) => DayFlightsLoad::Ready(date, day_flights),
+            Err(err) => DayFlightsLoad::Error(err),
+        };
+        true
     }
 
     // -- Navigation helpers --------------------------------------------------
@@ -1609,11 +1793,10 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     state.ensure_flights_list_synced();
     let mut changed = false;
     if let Some(result) = state.dashboard_latest.take() {
-        state.dashboard = match result {
-            Ok(data) => DashboardLoad::Ready(data),
-            Err(err) => DashboardLoad::Error(err),
-        };
-        changed = true;
+        changed |= state.apply_dashboard(result);
+    }
+    if let Some(outcome) = state.dashboard_day_flights_latest.take() {
+        changed |= state.apply_day_flights(outcome);
     }
     if let Some(outcome) = state.flights_list_latest.take() {
         changed |= state.apply_flights_list(outcome);
@@ -2140,5 +2323,66 @@ mod tests {
             panic!("expected ready model");
         };
         assert_eq!(data.model.name, "Logo 700");
+    }
+
+    #[test]
+    fn dashboard_activity_defaults_to_latest_day_and_guards_stale_day_loads() {
+        use super::{DashboardData, DayFlightsLoad};
+        use crate::db::stats::{ActivityDay, ActivitySummary, DailyStreaks, DashboardStats};
+        use chrono::NaiveDate;
+        use std::collections::BTreeMap;
+
+        let (_db, mut s) = state_on("dashboard-activity-state");
+        let d2025 = NaiveDate::from_ymd_opt(2025, 8, 12).unwrap();
+        let d2026 = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+
+        let mut days = BTreeMap::new();
+        days.insert(
+            d2025,
+            ActivityDay { date: d2025, flight_count: 2, total_duration: 600, models: vec![] },
+        );
+        days.insert(
+            d2026,
+            ActivityDay { date: d2026, flight_count: 4, total_duration: 1200, models: vec![] },
+        );
+
+        let data = DashboardData {
+            stats: DashboardStats {
+                total_flights: 6,
+                total_hours: 0.5,
+                average_duration: 300.0,
+                flights_this_month: 4,
+                top_models: vec![],
+            },
+            activity: ActivitySummary {
+                days,
+                available_years: vec![2026, 2025, 2024, 2023, 2022, 2021],
+                latest_active_date: Some(d2026),
+                streaks: DailyStreaks { current_days: 1, best_days: 3 },
+            },
+            initial_day_flights: Some((d2026, vec![])),
+        };
+
+        assert!(s.apply_dashboard(Ok(data)));
+        assert_eq!(s.dashboard_activity.selected_year, Some(2026));
+        assert_eq!(s.dashboard_activity.selected_date, Some(d2026));
+        assert!(matches!(s.dashboard_day_flights, DayFlightsLoad::Ready(d, _) if d == d2026));
+
+        // Year paging clamps cleanly to available_years.len() - MAX_VISIBLE_ACTIVITY_YEARS (6 - 5 = 1).
+        s.page_activity_years(5);
+        assert_eq!(s.dashboard_activity.year_page_offset, 1);
+        s.page_activity_years(-5);
+        assert_eq!(s.dashboard_activity.year_page_offset, 0);
+
+        // Switching to 2025 auto-selects 2025's latest active day without flashing Loading.
+        s.select_activity_year(2025);
+        assert_eq!(s.dashboard_activity.selected_year, Some(2025));
+        assert_eq!(s.dashboard_activity.selected_date, Some(d2025));
+
+        // Stale landing for 2026-12-19 is ignored while 2025-08-12 is selected.
+        assert!(!s.apply_day_flights((d2026, Ok(vec![]))));
+        // Landing for the active date 2025-08-12 updates the table.
+        assert!(s.apply_day_flights((d2025, Ok(vec![]))));
+        assert!(matches!(s.dashboard_day_flights, DayFlightsLoad::Ready(d, _) if d == d2025));
     }
 }

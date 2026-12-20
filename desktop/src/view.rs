@@ -4,11 +4,11 @@
 //! app feels like a native desktop window rather than a scrolling web page.
 //! Under `rune dev`, edits to function bodies in this file patch live without restarting.
 
-use rune::{Cx, El, ScrollSpec, col, el, row, text};
+use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text};
 
-use crate::db::flights::Flight;
 use crate::format;
-use crate::state::{DashboardData, DashboardLoad, Route, State};
+use crate::state::{DashboardData, DashboardLoad, DayFlightsLoad, Route, State};
+use crate::ui::activity_heatmap::activity_heatmap_card;
 use crate::ui::button::{Variant, button};
 use crate::ui::card;
 use crate::ui::flight_detail::flight_detail_screen;
@@ -18,7 +18,7 @@ use crate::ui::import::import_screen;
 use crate::ui::model_detail::model_detail_screen;
 use crate::ui::nav::top_nav;
 use crate::ui::palette;
-use crate::ui::theme::{self, Palette, H1, PARAGRAPH};
+use crate::ui::theme::{self, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
@@ -102,7 +102,7 @@ fn dashboard(s: &State, p: &Palette) -> El {
                 button(p, "Retry", Variant::Outline)
                     .on_press(|s: &mut State| s.refresh_dashboard()),
             ),
-        DashboardLoad::Ready(data) => dashboard_ready(data, p),
+        DashboardLoad::Ready(data) => dashboard_ready(s, data, p),
     };
 
     col().w_full().child(header).child(body)
@@ -117,8 +117,9 @@ fn centered_note(message: &str, color: rune::Color) -> El {
         .child(text(message.to_owned()).font(PARAGRAPH).color(color))
 }
 
-fn dashboard_ready(data: &DashboardData, p: &Palette) -> El {
+fn dashboard_ready(s: &State, data: &DashboardData, p: &Palette) -> El {
     let stats = &data.stats;
+    let streaks = data.activity.streaks;
 
     let stat_cards = row()
         .key("stat-cards")
@@ -127,71 +128,21 @@ fn dashboard_ready(data: &DashboardData, p: &Palette) -> El {
         .mb(24.0)
         .child(stat_tile(p, "Total Flights", stats.total_flights.to_string()))
         .child(stat_tile(p, "Total Hours", format::hours(stats.total_hours)))
-        .child(stat_tile(p, "Avg Duration", format::avg_duration_minutes(stats.average_duration)))
-        .child(stat_tile(p, "Flights This Month", stats.flights_this_month.to_string()));
-
-    let mut cards = vec![stat_cards];
-
-    if !stats.top_models.is_empty() {
-        cards.push(
-            card::list_card(
-                p,
-                "Most Flown (Top 5)",
-                None,
-                stats
-                    .top_models
-                    .iter()
-                    .enumerate()
-                    .map(|(i, model)| {
-                        let model_id = model.id;
-                        card::rank_row(
-                            p,
-                            i + 1,
-                            card::link_name(p, &model.name)
-                                .key(format!("top-model-link-{model_id}"))
-                                .on_press(move |s: &mut State| s.open_model_detail(model_id)),
-                            &card::flights_caption(model.flight_count),
-                        )
-                        .key(format!("model-{model_id}"))
-                    })
-                    .collect(),
-            )
-            .key("top-models")
-            .mb(16.0),
+        .child(stat_tile(p, "Flights This Month", stats.flights_this_month.to_string()))
+        .child(
+            card::streak_stat_card(p, streaks.current_days, streaks.best_days)
+                .key("stat-streak")
+                .grow(1.0),
         );
-    }
 
-    // The db sorts most-used first; unused packs (usage == None) are skipped, like the web.
-    let top_batteries: Vec<_> = data
-        .batteries
-        .iter()
-        .filter(|battery| battery.usage.is_some())
-        .take(5)
-        .collect();
-    if !top_batteries.is_empty() {
-        cards.push(
-            card::list_card(
-                p,
-                "Most-used Batteries (Top 5)",
-                Some(view_all(p, Route::Batteries)),
-                top_batteries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, battery)| {
-                        let flights = battery.usage.as_ref().map_or(0, |usage| usage.flight_count);
-                        ranked_row(p, i + 1, &battery.battery.name, flights, Route::Batteries)
-                            .key(format!("battery-{}", battery.battery.id))
-                    })
-                    .collect(),
-            )
-            .key("top-batteries")
-            .mb(16.0),
-        );
-    }
-
-    cards.push(recent_flights_card(&data.recent_flights, p).key("recent-flights"));
-
-    col().w_full().children(cards)
+    col()
+        .w_full()
+        .child(stat_cards)
+        .child(
+            activity_heatmap_card(p, &data.activity, &s.dashboard_activity)
+                .mb(16.0),
+        )
+        .child(selected_day_flights_card(s, data, p).key("day-flights-card"))
 }
 
 /// One equal-width stat tile (`grid-cols-4` cells).
@@ -199,54 +150,118 @@ fn stat_tile(p: &Palette, label: &str, value: String) -> El {
     card::stat_card(p, label, &value).grow(1.0)
 }
 
-/// Ranked list row whose name links to `route`, like the web's model/battery links.
-fn ranked_row(p: &Palette, rank: usize, name: &str, count: i64, route: Route) -> El {
-    card::rank_row(
-        p,
-        rank,
-        card::link_name(p, name).on_press(move |s: &mut State| s.route = route),
-        &card::flights_caption(count),
-    )
-}
+/// Unified flight table below the activity heatmap showing flights for the selected day
+/// (auto-populated with the most recent active day by default).
+fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El {
+    let selected_date = s.dashboard_activity.selected_date;
+    let latest_date = data.activity.latest_active_date;
 
-/// The small sky-colored "View All" header action.
-fn view_all(p: &Palette, route: Route) -> El {
-    text("View All")
-        .font(theme::CAPTION)
-        .color(p.sky)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut State| s.route = route)
-}
-
-fn recent_flights_card(flights: &[Flight], p: &Palette) -> El {
-    let body: El = if flights.is_empty() {
-        row()
-            .w_full()
-            .py(32.0)
-            .center()
-            .child(
-                text("No recent flights")
-                    .font(theme::BODY)
-                    .color(p.muted_foreground),
-            )
-    } else {
-        flight_table(p, flights)
+    let title = match selected_date {
+        Some(date) => format!("FLIGHTS ON {}", format::naive_date_long(date).to_uppercase()),
+        None => "FLIGHTS".to_owned(),
     };
 
-    let view_all_flights = text("View All")
-        .key("view-all-flights")
-        .font(theme::CAPTION)
-        .color(p.sky)
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut State| s.open_flights());
+    let (summary_caption, body): (Option<String>, El) = match &s.dashboard_day_flights {
+        DayFlightsLoad::Loading(_) => (
+            None,
+            row()
+                .w_full()
+                .py(32.0)
+                .center()
+                .child(
+                    text("Loading flights…")
+                        .font(theme::BODY)
+                        .color(p.muted_foreground),
+                ),
+        ),
+        DayFlightsLoad::Error(msg) => (
+            None,
+            row()
+                .w_full()
+                .py(32.0)
+                .center()
+                .child(text(format!("Error: {msg}")).font(theme::BODY).color(p.punch)),
+        ),
+        DayFlightsLoad::Ready(date, flights) => {
+            if flights.is_empty() {
+                (
+                    None,
+                    row()
+                        .w_full()
+                        .py(32.0)
+                        .center()
+                        .child(
+                            text(format!(
+                                "No flights logged on {}",
+                                format::naive_date_long(*date)
+                            ))
+                            .font(theme::BODY)
+                            .color(p.muted_foreground),
+                        ),
+                )
+            } else {
+                let total_sec: i64 = flights.iter().map(|f| f.duration).sum();
+                let count_word = if flights.len() == 1 { "flight" } else { "flights" };
+                let caption = format!(
+                    "{} {count_word} · {}",
+                    flights.len(),
+                    format::total_duration(total_sec)
+                );
+                (Some(caption), flight_table(p, flights))
+            }
+        }
+        DayFlightsLoad::Idle => (
+            None,
+            row()
+                .w_full()
+                .py(32.0)
+                .center()
+                .child(
+                    text("No flights logged yet")
+                        .font(theme::BODY)
+                        .color(p.muted_foreground),
+                ),
+        ),
+    };
 
-    card::card(p, false)
-        .child(card::card_header(
-            p,
-            "Recent Flights",
-            Some(view_all_flights),
-        ))
-        .child(body)
+    let mut actions = row().center_y().gap(16.0);
+    if latest_date.is_some() && selected_date != latest_date {
+        actions = actions.child(
+            text("Latest")
+                .key("jump-latest-day")
+                .font(CAPTION)
+                .color(p.sky)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| s.select_latest_activity_day()),
+        );
+    }
+    actions = actions.child(
+        text("View All")
+            .key("view-all-flights")
+            .font(CAPTION)
+            .color(p.sky)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut State| s.open_flights()),
+    );
+
+    let mut header = row()
+        .w_full()
+        .px(24.0)
+        .pt(16.0)
+        .pb(8.0)
+        .center_y()
+        .gap(12.0)
+        .child(text(title).font(SECTION).color(p.muted_foreground));
+    if let Some(caption) = summary_caption {
+        header = header.child(
+            text(caption)
+                .font(BODY_MEDIUM.features("'tnum' 1"))
+                .color(p.foreground),
+        );
+    }
+    header = header.child(spacer()).child(actions);
+
+    card::card(p, false).child(header).child(body)
 }
 
 // ---------------------------------------------------------------------------

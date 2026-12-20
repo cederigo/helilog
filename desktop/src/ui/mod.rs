@@ -1,6 +1,7 @@
 //! Reusable UI components for the HeliLog desktop app, styled after the web
 //! frontend's dark theme (`apps/frontend/src`).
 
+pub mod activity_heatmap;
 pub mod button;
 pub mod card;
 pub mod flight_detail;
