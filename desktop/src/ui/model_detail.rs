@@ -2,7 +2,7 @@
 //! plus inline model renaming and a normalization hint explaining how model names
 //! are matched (lowercase ASCII letters & digits `a-z0-9` only).
 
-use rune::{Cursor, El, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{El, TextStyle, Tx, col, el, row, text};
 
 use crate::db::models::{Model, normalize_model_name};
 use crate::format;
@@ -10,6 +10,7 @@ use crate::state::{ModelDetailData, ModelDetailLoad, State};
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
 use crate::ui::flight_table::{FlightTableOptions, flight_table_with};
+use crate::ui::input::TextInput;
 use crate::ui::theme::{self, BODY, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette};
 
 /// `<dt>` label in the Model Details card (`text-xs uppercase tracking-widest`).
@@ -125,29 +126,14 @@ fn details_card(s: &State, model: &Model, p: &Palette) -> El {
 }
 
 fn rename_editor(s: &State, p: &Palette) -> El {
-    let input = row()
-        .key("model-rename-input-box")
-        .grow(1.0)
-        .max_w(360.0)
-        .h(36.0)
-        .px(12.0)
-        .center_y()
-        .fill(p.background)
-        .border(1.0, p.sky)
-        .radius(theme::RADIUS_CONTROL)
-        .cursor(Cursor::Text)
-        .on_background_press(|_s: &mut State, tx: &mut Tx| tx.focus("model-rename-input", true))
-        .child(
-            text_input(&s.model_rename_input, BODY.lh(18.0))
-                .key("model-rename-input")
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
-                .color(p.foreground)
-                .placeholder("e.g. Logo 700", p.muted_foreground)
-                .on_edit(|s: &mut State| &mut s.model_rename_input)
-                .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_model_rename()),
-        );
+    let input = TextInput::new("model-rename-input", &s.model_rename_input, |s: &mut State| {
+        &mut s.model_rename_input
+    })
+    .placeholder("e.g. Logo 700")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_model_rename())
+    .build(p)
+    .grow(1.0)
+    .max_w(360.0);
 
     let save_btn = if s.model_rename_busy {
         disabled_button(p, "Saving…", Variant::Primary).key("model-rename-save")

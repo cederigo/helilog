@@ -13,7 +13,7 @@
 //! ([`crate::state::poll`] drains them). The web's `window.confirm` has no
 //! counterpart here, so the history's delete uses a two-step inline confirm.
 
-use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, row, text, text_input};
+use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, row, text};
 
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::format;
@@ -23,6 +23,7 @@ use crate::import::types::parse_warnings;
 use crate::state::{ImportStep, State};
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
+use crate::ui::input::TextInput;
 use crate::ui::table::{hairline, head_cell};
 use crate::ui::theme::{
     self, BODY, BODY_BOLD, BODY_MEDIUM, CAPTION, H2, NUMBER, Palette, SECTION,
@@ -592,38 +593,44 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
 // ---------------------------------------------------------------------------
 
 fn manual_form(s: &State, p: &Palette) -> El {
-    let model = styled_text_input(p, "manual-model", &s.manual_model, |s: &mut State| {
+    let model = TextInput::new("manual-model", &s.manual_model, |s: &mut State| {
         &mut s.manual_model
     })
-    .w_full()
-    .placeholder("e.g. Logo 700", p.muted_foreground)
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
+    .placeholder("e.g. Logo 700")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual())
+    .build(p)
+    .w_full();
 
-    let date = styled_text_input(p, "manual-date", &s.manual_date, |s: &mut State| {
+    let date = TextInput::new("manual-date", &s.manual_date, |s: &mut State| {
         &mut s.manual_date
     })
-    .w_full()
-    .placeholder("YYYY-MM-DD or YYYY-MM-DD HH:MM", p.muted_foreground)
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
+    .placeholder("YYYY-MM-DD or YYYY-MM-DD HH:MM")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual())
+    .build(p)
+    .w_full();
 
-    let minutes = styled_text_input(p, "manual-minutes", &s.manual_minutes, |s: &mut State| {
+    let minutes = TextInput::new("manual-minutes", &s.manual_minutes, |s: &mut State| {
         &mut s.manual_minutes
     })
-    .placeholder("min", p.muted_foreground)
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
-    let seconds = styled_text_input(p, "manual-seconds", &s.manual_seconds, |s: &mut State| {
+    .placeholder("min")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual())
+    .build(p)
+    .w(96.0);
+    let seconds = TextInput::new("manual-seconds", &s.manual_seconds, |s: &mut State| {
         &mut s.manual_seconds
     })
-    .placeholder("sec", p.muted_foreground)
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
+    .placeholder("sec")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual())
+    .build(p)
+    .w(96.0);
 
     let duration = row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(minutes.w(96.0))
+        .child(minutes)
         .child(text("min").font(BODY).color(p.muted_foreground))
-        .child(seconds.w(96.0))
+        .child(seconds)
         .child(text("sec").font(BODY).color(p.muted_foreground));
 
     let mut form = col()
@@ -643,23 +650,24 @@ fn manual_form(s: &State, p: &Palette) -> El {
 
     form = form
         .child(
-            card::card(p, false).child(
-                col()
-                    .w_full()
-                    .px(16.0)
-                    .py(16.0)
-                    .gap(theme::GAP)
-                    .child(field(
-                        p,
-                        "Model",
-                        model,
-                        Some("Pick an existing model or type a new name to create it."),
-                    ))
-                    .child(field(p, "Date & time", date, None))
-                    .child(field(p, "Duration", duration, None)),
-            ),
+            card::card(p, false)
+                .child(
+                    col()
+                        .w_full()
+                        .px(16.0)
+                        .py(16.0)
+                        .gap(theme::GAP)
+                        .child(field(
+                            p,
+                            "Model",
+                            model,
+                            Some("Pick an existing model or type a new name to create it."),
+                        ))
+                        .child(field(p, "Date & time", date, None))
+                        .child(field(p, "Duration", duration, None)),
+                )
+                .key("form-card"),
         )
-        .key("form-card")
         .child(
             row()
                 .gap(8.0)
@@ -697,25 +705,6 @@ fn field(p: &Palette, label: &str, control: El, hint: Option<&str>) -> El {
         );
     }
     column
-}
-
-/// Shared single-line styled text input used across the import forms.
-fn styled_text_input(
-    p: &Palette,
-    key: &'static str,
-    edit: &rune::TextEdit,
-    getter: impl for<'a> Fn(&'a mut State) -> &'a mut rune::TextEdit + Copy + 'static,
-) -> El {
-    text_input(edit, theme::BODY.lh(18.0))
-        .key(key)
-        .single_line()
-        .h(36.0)
-        .px(12.0)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .color(p.foreground)
-        .on_edit(getter)
 }
 
 // ---------------------------------------------------------------------------
@@ -952,19 +941,21 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
 fn vbar_form(s: &State, p: &Palette) -> El {
     let reimport = s.vbar_reimport_id.is_some();
 
-    let username = styled_text_input(p, "vbar-username", &s.vbar_username, |s: &mut State| {
+    let username = TextInput::new("vbar-username", &s.vbar_username, |s: &mut State| {
         &mut s.vbar_username
     })
-    .w_full()
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar())
+    .build(p)
+    .w_full();
 
     // Secure input: masked, no copy/undo, redacted in the a11y tree.
-    let password = styled_text_input(p, "vbar-password", &s.vbar_password, |s: &mut State| {
+    let password = TextInput::new("vbar-password", &s.vbar_password, |s: &mut State| {
         &mut s.vbar_password
     })
     .secure()
-    .w_full()
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar())
+    .build(p)
+    .w_full();
 
     let mut card_body = col()
         .w_full()
@@ -975,11 +966,12 @@ fn vbar_form(s: &State, p: &Palette) -> El {
         .child(field(p, "Password", password, None));
     if !reimport {
         let description =
-            styled_text_input(p, "vbar-description", &s.vbar_description, |s: &mut State| {
+            TextInput::new("vbar-description", &s.vbar_description, |s: &mut State| {
                 &mut s.vbar_description
             })
-            .w_full()
-            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar())
+            .build(p)
+            .w_full();
         card_body = card_body.child(field(p, "Description (optional)", description, None));
     }
     card_body = card_body.child(

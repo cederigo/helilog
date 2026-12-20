@@ -8,6 +8,7 @@ pub mod flight_detail;
 pub mod flight_table;
 pub mod flights_list;
 pub mod import;
+pub mod input;
 pub mod model_detail;
 pub mod nav;
 pub mod table;

@@ -2,15 +2,14 @@
 //! header with total count, search + model filter dropdown + Clear action,
 //! sortable paginated [`FlightTable`], empty states, and Previous/Next pagination.
 
-use rune::{
-    Align, Color, Cursor, El, ScrollSpec, Side, Tx, col, el, row, spacer, text, text_input,
-};
+use rune::{Align, Color, Cursor, El, ScrollSpec, Side, Tx, col, el, row, spacer, text};
 
 use crate::db::models::ModelRef;
 use crate::state::{FlightsListData, FlightsListLoad, Route, State};
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
 use crate::ui::flight_table::{FlightTableOptions, flight_table_with};
+use crate::ui::input::TextInput;
 use crate::ui::table::hairline;
 use crate::ui::theme::{self, BODY, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette};
 
@@ -187,28 +186,13 @@ fn flights_list_ready(s: &State, data: &FlightsListData, p: &Palette) -> El {
 }
 
 fn filters_bar(s: &State, models: &[ModelRef], current_page: i64, p: &Palette) -> El {
-    let search_input = row()
-        .key("flights-search-box")
-        .w(256.0)
-        .h(36.0)
-        .px(12.0)
-        .center_y()
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .cursor(Cursor::Text)
-        .on_background_press(|_s: &mut State, tx: &mut Tx| tx.focus("flights-search", true))
-        .child(
-            text_input(&s.flights_search, BODY.lh(18.0))
-                .key("flights-search")
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
-                .color(p.foreground)
-                .placeholder("Search by model…", p.muted_foreground)
-                .on_edit(|s: &mut State| &mut s.flights_search)
-                .on_submit(|s: &mut State, _tx: &mut Tx| s.ensure_flights_list_synced()),
-        );
+    let search_input = TextInput::new("flights-search", &s.flights_search, |s: &mut State| {
+        &mut s.flights_search
+    })
+    .placeholder("Search by model…")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.ensure_flights_list_synced())
+    .build(p)
+    .w(256.0);
 
     let model_picker = model_filter_picker(s, models, p);
 
