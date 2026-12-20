@@ -10,12 +10,12 @@
 //! - **create**: insert a `running` row → save the raw files under
 //!   `<config dir>/imports/<id>_<format>/` → record the directory → run
 //!   parse → persist → `complete`/`error`.
-//! - **reimport**: delete the linked entities (telemetry → flights → batteries →
-//!   models, in one transaction) → reset the row → re-run the pipeline on the
-//!   saved raw files.
-//! - **delete**: remove the row (the migration's `ON DELETE CASCADE` foreign keys
-//!   take the flights → telemetry, models and batteries with it) and best-effort
-//!   remove the raw-files directory.
+//! - **reimport**: delete the linked entities (telemetry → flights → unreferenced
+//!   batteries → unreferenced models, in one transaction) → reset the row → re-run
+//!   the pipeline on the saved raw files.
+//! - **delete**: remove the row along with its flights → telemetry and any
+//!   unreferenced models/batteries (reassigning shared models/batteries so other
+//!   imports' flights stay intact) and best-effort remove the raw-files directory.
 //!
 //! Manual entry is the odd one out: it writes the flight directly (resolve-or-create
 //! the model by normalized name, no import row), mirroring the web's
@@ -28,7 +28,6 @@ use std::sync::atomic::AtomicBool;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
-use diesel::sqlite::SqliteConnection;
 
 use super::edgetx::parse_edgetx_dir;
 use super::persist::{self, persist_parsed_import};
@@ -37,7 +36,7 @@ use super::types::{local_naive_to_utc, ParsedImport};
 use super::vbar;
 use super::ImportError;
 use crate::config::Config;
-use crate::db::{self, schema::{battery, flight, flight_telemetry_point, model}, DbError};
+use crate::db::{self, schema::{flight, model}};
 
 /// The parser key for EdgeTX imports (the backend's `parsers` map key).
 pub const FORMAT_EDGETX: &str = "edgetx";
@@ -285,7 +284,9 @@ pub fn reimport(
         eprintln!("HeliLog: cannot reset import {import_id} for re-import: {err}");
         return Err(ImportError::Db(err));
     }
-    if let Err(err) = delete_linked_entities(&mut conn, import_id) {
+    if let Err(err) = db::imports::delete_linked_entities(&mut conn, import_id)
+        .map_err(ImportError::Db)
+    {
         // The row is `running`, so the failure write applies; surface it and
         // stop before the pipeline.
         eprintln!("HeliLog: re-import {import_id} failed while deleting linked entities: {err}");
@@ -297,9 +298,9 @@ pub fn reimport(
     run_pipeline(config, import_id, &format, &raw_data_path, creds, cancel, sink)
 }
 
-/// Delete an import: the row (cascading to its flights → telemetry, models and
-/// batteries via the migration's foreign keys) and, best effort, the raw-files
-/// directory. Mirrors the backend's `delete`.
+/// Delete an import: the row along with its flights → telemetry and unreferenced
+/// models/batteries (preserving shared models/batteries and other imports'
+/// flights) and, best effort, the raw-files directory.
 pub fn delete_import(config: &Config, import_id: i64) -> Result<(), ImportError> {
     let mut conn = db::connect(&config.db_path)?;
     let record = db::imports::find(&mut conn, import_id)?
@@ -321,29 +322,6 @@ pub fn delete_import(config: &Config, import_id: i64) -> Result<(), ImportError>
             }
         }
     }
-    Ok(())
-}
-
-/// Delete everything an import created, in the backend's order (flights before
-/// batteries so this import's own flights never block the battery delete; a
-/// battery still referenced by another import's flight keeps that flight via the
-/// `SET NULL` foreign key). One transaction, like the backend's `$transaction`.
-fn delete_linked_entities(conn: &mut SqliteConnection, import_id: i64) -> Result<(), ImportError> {
-    conn.transaction(|conn| -> Result<(), DbError> {
-        let imported_flight_ids = flight::table
-            .filter(flight::import_id.eq(import_id))
-            .select(flight::id);
-        diesel::delete(
-            flight_telemetry_point::table
-                .filter(flight_telemetry_point::flight_id.eq_any(imported_flight_ids)),
-        )
-        .execute(conn)?;
-        diesel::delete(flight::table.filter(flight::import_id.eq(import_id))).execute(conn)?;
-        diesel::delete(battery::table.filter(battery::import_id.eq(import_id))).execute(conn)?;
-        diesel::delete(model::table.filter(model::import_id.eq(import_id))).execute(conn)?;
-        Ok(())
-    })
-    .map_err(ImportError::Db)?;
     Ok(())
 }
 
@@ -418,4 +396,138 @@ pub fn create_manual_flight(
         ))
         .execute(&mut conn)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::imports::ImportStatus;
+    use std::sync::atomic::AtomicU32;
+
+    static TEST_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    struct TestWorkspace {
+        dir: PathBuf,
+        config: Config,
+    }
+
+    impl TestWorkspace {
+        fn new(name: &str) -> Self {
+            let serial = TEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "helilog-service-test-{name}-{}-{serial}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create test workspace");
+            let config = Config::for_data_dir(dir.clone());
+            let _conn = db::open(&config.db_path).expect("open migrated db");
+            Self { dir, config }
+        }
+    }
+
+    impl Drop for TestWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn edgetx_fixture(file: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/import/testdata/edgetx")
+            .join(file)
+    }
+
+    /// Two EdgeTX imports sharing a model (`Merge Heli`): re-importing the first
+    /// import (which created the model) must not delete the shared model or the
+    /// second import's flights and telemetry; deleting the first import afterwards
+    /// must also preserve the shared model and the second import's flight.
+    #[test]
+    fn reimport_and_delete_preserve_other_imports_sharing_models() {
+        let ws = TestWorkspace::new("shared-models");
+        let no_cancel = || Arc::new(AtomicBool::new(false));
+
+        // Import 1 creates `Merge Heli` (shared) and `Oxy5` (exclusive).
+        let imp1 = start_edge_tx_import(
+            &ws.config,
+            &[
+                edgetx_fixture("Merge Heli-2026-09-05-105941.csv"),
+                edgetx_fixture("Oxy5-2026-08-15-142457.csv"),
+            ],
+        )
+        .expect("start imp1");
+        run_edge_tx_pipeline(&ws.config, imp1, no_cancel(), None).expect("run imp1");
+
+        // Import 2 adds another flight for the same `Merge Heli` model.
+        let imp2 = start_edge_tx_import(
+            &ws.config,
+            &[edgetx_fixture("Merge Heli-2026-09-05-110124.csv")],
+        )
+        .expect("start imp2");
+        run_edge_tx_pipeline(&ws.config, imp2, no_cancel(), None).expect("run imp2");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect");
+        let imp2_flight_before: (i64, i64) = flight::table
+            .filter(flight::import_id.eq(imp2))
+            .select((flight::id, flight::model_id))
+            .first(&mut conn)
+            .expect("imp2 flight exists before reimport");
+        let imp2_telemetry_before: i64 = crate::db::schema::flight_telemetry_point::table
+            .filter(crate::db::schema::flight_telemetry_point::flight_id.eq(imp2_flight_before.0))
+            .count()
+            .get_result(&mut conn)
+            .expect("count imp2 telemetry");
+        assert!(imp2_telemetry_before > 0);
+        drop(conn);
+
+        // Re-import Import 1: Import 2's flight, telemetry, and shared model must survive.
+        reimport(&ws.config, imp1, None, no_cancel(), None).expect("reimport imp1");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after reimport");
+        let rec1 = db::imports::find(&mut conn, imp1)
+            .expect("find imp1")
+            .expect("imp1 exists");
+        let rec2 = db::imports::find(&mut conn, imp2)
+            .expect("find imp2")
+            .expect("imp2 exists");
+        assert_eq!(rec1.status, ImportStatus::Complete);
+        assert_eq!(rec1.counts.flights, 2);
+        assert_eq!(rec1.counts.models, 2);
+        assert_eq!(rec2.status, ImportStatus::Complete);
+        assert_eq!(rec2.counts.flights, 1, "imp2 flight must not be deleted on imp1 reimport");
+        assert_eq!(rec2.counts.models, 0);
+
+        let imp2_flight_after: (i64, i64) = flight::table
+            .filter(flight::import_id.eq(imp2))
+            .select((flight::id, flight::model_id))
+            .first(&mut conn)
+            .expect("imp2 flight exists after reimport");
+        assert_eq!(imp2_flight_after, imp2_flight_before, "imp2 flight and model_id untouched");
+
+        let imp2_telemetry_after: i64 = crate::db::schema::flight_telemetry_point::table
+            .filter(crate::db::schema::flight_telemetry_point::flight_id.eq(imp2_flight_after.0))
+            .count()
+            .get_result(&mut conn)
+            .expect("count imp2 telemetry after");
+        assert_eq!(imp2_telemetry_after, imp2_telemetry_before);
+
+        let total_models: i64 = model::table.count().get_result(&mut conn).expect("count models");
+        let total_flights: i64 = flight::table.count().get_result(&mut conn).expect("count flights");
+        assert_eq!(total_models, 2);
+        assert_eq!(total_flights, 3);
+        drop(conn);
+
+        // Deleting Import 1 must also keep the shared model and Import 2's flight intact.
+        delete_import(&ws.config, imp1).expect("delete imp1");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after delete");
+        let rec2 = db::imports::find(&mut conn, imp2)
+            .expect("find imp2")
+            .expect("imp2 exists");
+        assert_eq!(rec2.counts.flights, 1);
+        assert_eq!(rec2.counts.models, 1, "shared model ownership transferred to imp2");
+        let total_models: i64 = model::table.count().get_result(&mut conn).expect("count models");
+        let total_flights: i64 = flight::table.count().get_result(&mut conn).expect("count flights");
+        assert_eq!(total_models, 1);
+        assert_eq!(total_flights, 1);
+    }
 }
