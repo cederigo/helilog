@@ -56,11 +56,12 @@ use crate::import::service;
 use crate::import::vbar::VbarCredentials;
 
 /// Top-level screens of the app.
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Route {
     #[default]
     Dashboard,
     Flights,
+    FlightDetail(i64),
     Models,
     Batteries,
     Import,
@@ -72,11 +73,127 @@ impl Route {
         match self {
             Self::Dashboard => "Dashboard",
             Self::Flights => "Flights",
+            Self::FlightDetail(_) => "Flight",
             Self::Models => "Models",
             Self::Batteries => "Batteries",
             Self::Import => "Import",
             Self::Settings => "Settings",
         }
+    }
+}
+
+/// Everything the flight detail screen renders, bundled into one background
+/// request so the flight record, telemetry points, and merge suggestion stay
+/// consistent.
+pub struct FlightDetailData {
+    pub flight: flights::FlightDetail,
+    pub telemetry: Arc<Vec<flights::TelemetryPoint>>,
+    pub merge_into_id: Option<i64>,
+}
+
+/// Load state of the flight detail screen.
+#[derive(Default)]
+pub enum FlightDetailLoad {
+    #[default]
+    Idle,
+    Loading(i64),
+    Ready(FlightDetailData),
+    Error(String),
+}
+
+/// Active pointer drag mode on the telemetry chart or its range slider.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum ChartDragMode {
+    #[default]
+    None,
+    /// Panning the main plot when zoomed in.
+    PlotPan { start_zoom: (f32, f32) },
+    /// Dragging the range slider's left handle.
+    SliderLeft,
+    /// Dragging the range slider's right handle.
+    SliderRight,
+    /// Dragging the range slider's selected window to pan.
+    SliderBody { start_zoom: (f32, f32) },
+}
+
+/// Minimum visible zoom span (2% of the flight duration).
+pub const CHART_MIN_ZOOM_SPAN: f32 = 0.02;
+
+/// Interactive state for the flight telemetry chart (visible series, zoom window,
+/// hover crosshair, and active drag).
+#[derive(Clone, Copy, Debug)]
+pub struct TelemetryChartState {
+    pub visible: [bool; 6],
+    pub zoom_start: f32,
+    pub zoom_end: f32,
+    /// Hover position normalized to `0.0..=1.0` across the visible plot width.
+    pub hover_t: Option<f32>,
+    pub drag_mode: ChartDragMode,
+    /// Last laid-out width of the main plot canvas in points (updated via `on_layout`).
+    pub plot_width: f32,
+}
+
+impl Default for TelemetryChartState {
+    fn default() -> Self {
+        Self {
+            visible: [true; 6],
+            zoom_start: 0.0,
+            zoom_end: 1.0,
+            hover_t: None,
+            drag_mode: ChartDragMode::None,
+            plot_width: 928.0,
+        }
+    }
+}
+
+impl TelemetryChartState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom_start > 1e-4 || self.zoom_end < 1.0 - 1e-4
+    }
+
+    pub fn toggle_series(&mut self, index: usize) {
+        if let Some(slot) = self.visible.get_mut(index) {
+            *slot = !*slot;
+        }
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom_start = 0.0;
+        self.zoom_end = 1.0;
+    }
+
+    /// Zoom around normalized plot anchor `anchor_t` (`0.0..=1.0`).
+    /// `scale_factor > 1.0` zooms in (smaller span); `< 1.0` zooms out.
+    pub fn zoom_at(&mut self, scale_factor: f32, anchor_t: f32) {
+        let anchor_t = anchor_t.clamp(0.0, 1.0);
+        let old_span = (self.zoom_end - self.zoom_start).max(CHART_MIN_ZOOM_SPAN);
+        let new_span = (old_span / scale_factor.max(0.05)).clamp(CHART_MIN_ZOOM_SPAN, 1.0);
+        let focus = self.zoom_start + anchor_t * old_span;
+        let mut start = focus - anchor_t * new_span;
+        let mut end = start + new_span;
+        if start < 0.0 {
+            end -= start;
+            start = 0.0;
+        }
+        if end > 1.0 {
+            start -= end - 1.0;
+            end = 1.0;
+        }
+        self.zoom_start = start.clamp(0.0, 1.0 - CHART_MIN_ZOOM_SPAN);
+        self.zoom_end = end.clamp(self.zoom_start + CHART_MIN_ZOOM_SPAN, 1.0);
+    }
+
+    /// Shift the zoom window by `delta_data` in normalized full-series `[0, 1]` units,
+    /// keeping the current span width constant.
+    pub fn pan_window_from(&mut self, start_zoom: (f32, f32), delta_data: f32) {
+        let span = (start_zoom.1 - start_zoom.0).clamp(CHART_MIN_ZOOM_SPAN, 1.0);
+        let start = (start_zoom.0 + delta_data).clamp(0.0, 1.0 - span);
+        self.zoom_start = start;
+        self.zoom_end = (start + span).min(1.0);
     }
 }
 
@@ -155,10 +272,26 @@ impl PipelineActionKind {
 
 pub struct State {
     pub route: Route,
+    /// Route to return to when pressing "← Back" on a detail screen.
+    pub route_return: Route,
     pub config: Config,
     pub dashboard: DashboardLoad,
     /// Dedicated slot for the dashboard fetch (latest-wins is per slot).
     pub dashboard_latest: Latest<Result<DashboardData, String>>,
+
+    // -- Flight detail screen ------------------------------------------------
+    pub flight_detail: FlightDetailLoad,
+    pub flight_chart: TelemetryChartState,
+    /// Inline two-step confirmation for "Merge with previous" (the web uses `window.confirm`).
+    pub confirm_merge: bool,
+    /// True while a flight merge is running on [`State::flight_merge_latest`].
+    pub merge_busy: bool,
+    /// Error from the last merge attempt, cleared on navigation.
+    pub merge_error: Option<String>,
+    /// Dedicated slot for loading a flight's detail + telemetry + merge suggestion.
+    pub flight_detail_latest: Latest<(i64, Result<FlightDetailData, String>)>,
+    /// Dedicated slot for merging a flight with its preceding continuation flight.
+    pub flight_merge_latest: Latest<Result<i64, String>>,
 
     // -- Import screens ------------------------------------------------------
     /// Which step of the import screen is shown.
@@ -247,9 +380,17 @@ impl State {
     pub fn new(config: Config) -> Self {
         Self {
             route: Route::default(),
+            route_return: Route::Dashboard,
             config,
             dashboard: DashboardLoad::default(),
             dashboard_latest: Latest::default(),
+            flight_detail: FlightDetailLoad::default(),
+            flight_chart: TelemetryChartState::default(),
+            confirm_merge: false,
+            merge_busy: false,
+            merge_error: None,
+            flight_detail_latest: Latest::default(),
+            flight_merge_latest: Latest::default(),
             import_step: ImportStep::default(),
             import_history: Vec::new(),
             import_history_loading: false,
@@ -315,6 +456,113 @@ impl State {
                 batteries::find_all_with_usage(&mut conn).map_err(|err| err.to_string())?;
             Ok(DashboardData { stats, recent_flights, batteries })
         });
+    }
+
+    // -- Flight detail screen ------------------------------------------------
+
+    /// Open a flight's detail screen and fetch its record, telemetry, and merge
+    /// suggestion from the local db.
+    pub fn open_flight_detail(&mut self, id: i64) {
+        if !matches!(self.route, Route::FlightDetail(_)) {
+            self.route_return = self.route;
+        }
+        self.route = Route::FlightDetail(id);
+        self.confirm_merge = false;
+        self.merge_error = None;
+        self.flight_chart.reset();
+        self.refresh_flight_detail(id);
+    }
+
+    /// Return from the flight detail screen to the previous route.
+    pub fn flight_detail_back(&mut self) {
+        self.confirm_merge = false;
+        self.merge_error = None;
+        let target = if matches!(self.route_return, Route::FlightDetail(_)) {
+            Route::Dashboard
+        } else {
+            self.route_return
+        };
+        self.route = target;
+    }
+
+    /// (Re)fetch the flight detail, telemetry points, and continuation merge suggestion.
+    pub fn refresh_flight_detail(&mut self, id: i64) {
+        let db_path = self.config.db_path.clone();
+        let keep_visible = matches!(
+            &self.flight_detail,
+            FlightDetailLoad::Ready(data) if data.flight.id == id
+        );
+        if !keep_visible {
+            self.flight_detail = FlightDetailLoad::Loading(id);
+        }
+        self.flight_detail_latest.request(id, move |flight_id| {
+            let outcome = (|| -> Result<FlightDetailData, String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                let Some((flight, telemetry)) =
+                    flights::find_detail(&mut conn, flight_id).map_err(|err| err.to_string())?
+                else {
+                    return Err(format!("Flight {flight_id} not found"));
+                };
+                let merge_into_id = flights::merge_suggestion(&mut conn, flight_id)
+                    .map_err(|err| err.to_string())?;
+                Ok(FlightDetailData {
+                    flight,
+                    telemetry: Arc::new(telemetry),
+                    merge_into_id,
+                })
+            })();
+            (flight_id, outcome)
+        });
+    }
+
+    /// Merge the currently displayed flight into its suggested previous continuation
+    /// flight (background). On success, navigates to the surviving flight and refreshes
+    /// the dashboard.
+    pub fn merge_with_previous(&mut self) {
+        if self.merge_busy {
+            return;
+        }
+        let FlightDetailLoad::Ready(data) = &self.flight_detail else {
+            return;
+        };
+        let Some(prev_id) = data.merge_into_id else {
+            return;
+        };
+        let current_id = data.flight.id;
+        let db_path = self.config.db_path.clone();
+        self.merge_busy = true;
+        self.confirm_merge = false;
+        self.merge_error = None;
+        self.flight_merge_latest.request((prev_id, current_id), move |(prev_id, current_id)| {
+            let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+            flights::merge_flights(&mut conn, &[prev_id, current_id]).map_err(|err| err.to_string())
+        });
+    }
+
+    fn apply_flight_detail(&mut self, (id, result): (i64, Result<FlightDetailData, String>)) -> bool {
+        if self.route != Route::FlightDetail(id) {
+            return false;
+        }
+        self.flight_detail = match result {
+            Ok(data) => FlightDetailLoad::Ready(data),
+            Err(err) => FlightDetailLoad::Error(err),
+        };
+        true
+    }
+
+    fn apply_flight_merge(&mut self, result: Result<i64, String>) -> bool {
+        self.merge_busy = false;
+        self.confirm_merge = false;
+        match result {
+            Ok(survivor_id) => {
+                self.refresh_dashboard();
+                self.open_flight_detail(survivor_id);
+            }
+            Err(err) => {
+                self.merge_error = Some(err);
+            }
+        }
+        true
     }
 
     // -- Import screens ------------------------------------------------------
@@ -385,7 +633,6 @@ impl State {
         self.import_error = None;
         self.import_action.request((), move |_| {
             let outcome = service::create_manual_flight(&config, &model, date, duration)
-                .map(|()| 0)
                 .map_err(|err| err.to_string());
             (FormActionKind::Manual, outcome)
         });
@@ -683,13 +930,14 @@ impl State {
             FormActionKind::Manual => {
                 self.manual_saving = false;
                 match result {
-                    Ok(_) => {
+                    Ok(flight_id) => {
                         self.manual_model.text.clear();
                         self.manual_date.text.clear();
                         self.manual_minutes.text.clear();
                         self.manual_seconds.text.clear();
                         self.go_step(ImportStep::Chooser);
                         self.refresh_dashboard();
+                        self.open_flight_detail(flight_id);
                     }
                     Err(err) => self.import_error = Some(err),
                 }
@@ -901,6 +1149,12 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
             Err(err) => DashboardLoad::Error(err),
         };
         changed = true;
+    }
+    if let Some(outcome) = state.flight_detail_latest.take() {
+        changed |= state.apply_flight_detail(outcome);
+    }
+    if let Some(outcome) = state.flight_merge_latest.take() {
+        changed |= state.apply_flight_merge(outcome);
     }
     if let Some(outcome) = state.import_action.take() {
         changed |= state.apply_form_action(outcome);
@@ -1244,5 +1498,51 @@ mod tests {
         s.dashboard = super::DashboardLoad::Idle;
         s.apply_stop_action((3, Ok(())));
         assert!(matches!(s.dashboard, super::DashboardLoad::Loading));
+    }
+
+    #[test]
+    fn open_flight_detail_tracks_return_route_and_ignores_stale_landings() {
+        use super::{FlightDetailLoad, Route};
+
+        let (_db, mut s) = state_on("flight-detail-nav");
+        s.route = Route::Dashboard;
+        s.open_flight_detail(42);
+        assert_eq!(s.route, Route::FlightDetail(42));
+        assert_eq!(s.route_return, Route::Dashboard);
+        assert!(matches!(s.flight_detail, FlightDetailLoad::Loading(42)));
+
+        // Switching to another flight keeps Dashboard as the return route.
+        s.open_flight_detail(43);
+        assert_eq!(s.route, Route::FlightDetail(43));
+        assert_eq!(s.route_return, Route::Dashboard);
+
+        // A stale landing for flight 42 is ignored.
+        assert!(!s.apply_flight_detail((42, Err("stale".to_owned()))));
+        assert!(matches!(s.flight_detail, FlightDetailLoad::Loading(43)));
+
+        // Back returns to Dashboard.
+        s.flight_detail_back();
+        assert_eq!(s.route, Route::Dashboard);
+    }
+
+    #[test]
+    fn telemetry_chart_zoom_and_pan_stay_clamped() {
+        let mut chart = super::TelemetryChartState::default();
+        assert!(!chart.is_zoomed());
+        chart.zoom_at(2.0, 0.5);
+        assert!(chart.is_zoomed());
+        assert!((chart.zoom_start - 0.25).abs() < 1e-4);
+        assert!((chart.zoom_end - 0.75).abs() < 1e-4);
+
+        chart.pan_window_from((chart.zoom_start, chart.zoom_end), 0.5);
+        assert!((chart.zoom_end - 1.0).abs() < 1e-4);
+        assert!((chart.zoom_start - 0.5).abs() < 1e-4);
+
+        chart.toggle_series(2);
+        assert!(!chart.visible[2]);
+        assert!(chart.visible[0]);
+
+        chart.reset_zoom();
+        assert!(!chart.is_zoomed());
     }
 }

@@ -1,10 +1,11 @@
 //! Flight table mirroring `apps/frontend/src/components/FlightTable.tsx`: an uppercase
 //! `text-xs` header row over `text-sm` rows with hairline separators and a hover fill.
 
-use rune::{Color, El, col, row, text};
+use rune::{Color, Cursor, El, col, row, text};
 
 use crate::db::flights::Flight;
 use crate::format;
+use crate::state::State;
 
 use super::table::{hairline, head_cell};
 use super::theme::{BODY_MEDIUM, NUMBER, Palette};
@@ -27,8 +28,10 @@ const COLUMNS: [(&str, Option<f32>); 6] = [
     ("Charge Used", Some(COL_CHARGE)),
 ];
 
-/// One data row: `px-4 py-4` cells, tabular numerals, `hover:bg-muted/50` fill.
+/// One data row: `px-4 py-4` cells, tabular numerals, `hover:bg-muted/50` fill,
+/// clickable to open the flight's detail screen.
 fn data_row(p: &Palette, flight: &Flight) -> El {
+    let flight_id = flight.id;
     let cell = |width: Option<f32>, content: El| {
         let mut c = row().px(16.0).py(16.0).center_y().child(content);
         c = match width {
@@ -38,9 +41,12 @@ fn data_row(p: &Palette, flight: &Flight) -> El {
         c
     };
     row()
+        .key(format!("flight-row-{flight_id}"))
         .w_full()
         .fill(Color::TRANSPARENT)
         .hover_fill(p.row_hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_flight_detail(flight_id))
         .child(cell(Some(COL_DATE), numeric(p, format::timestamp(flight.date))))
         .child(cell(None, text(&flight.model.name).font(BODY_MEDIUM).color(p.sky)))
         .child(cell(Some(COL_DURATION), numeric(p, format::duration(flight.duration))))
@@ -70,7 +76,7 @@ pub fn flight_table(p: &Palette, flights: &[Flight]) -> El {
         ));
     for (i, flight) in flights.iter().enumerate() {
         if i > 0 {
-            table = table.child(hairline(p));
+            table = table.child(hairline(p).key(format!("flight-sep-{}", flight.id)));
         }
         table = table.child(data_row(p, flight));
     }

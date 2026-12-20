@@ -20,7 +20,7 @@ use helilog_desktop::config::{Config, default_data_dir};
 use helilog_desktop::db::{
     self,
     imports::ImportStatus,
-    schema::{battery, flight, import, model},
+    schema::{battery, flight, flight_telemetry_point, import, model},
 };
 
 /// Schema file this tool regenerates, relative to the crate root.
@@ -292,20 +292,46 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
             .returning(battery::id)
             .get_result(conn)?;
 
-        let flights = [
-            (logo700, Some(pack_a), 2, 310, Some(2200), Some(3840.5), Some(3420.0)),
-            (logo700, Some(pack_a), 20, 295, Some(2180), Some(3610.0), Some(3210.0)),
-            (logo550, Some(pack_b), 26, 360, Some(2450), Some(2120.4), Some(2850.0)),
-            (logo700, Some(pack_a), 52, 325, Some(2210), Some(4015.2), Some(3560.0)),
-            (oxy3, Some(pack_c), 78, 240, Some(3400), Some(890.0), Some(1180.0)),
-            (logo550, Some(pack_b), 120, 345, Some(2410), Some(1980.0), Some(2710.0)),
-            (logo700, Some(pack_a), 240, 300, Some(2190), Some(3720.0), Some(3300.0)),
-            (oxy3, None, 800, 215, None, None, None),
+        // Two most recent Logo 700 flights are a continuation pair (same pack, 75 s
+        // motor-off pause, carried-over charge counter) so Flight Detail's "Merge with
+        // previous" flow is immediately exercisable on seeded data.
+        let base_recent = now - TimeDelta::hours(2);
+        let flights: [(
+            i64,
+            Option<i64>,
+            chrono::NaiveDateTime,
+            i64,
+            Option<i64>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<(i64, f64)>, // (cells, charge_offset) for synthetic telemetry
+        ); 8] = [
+            (logo700, Some(pack_a), base_recent + TimeDelta::seconds(255), 145, Some(2200), Some(3840.5), Some(84.2), Some(44.35), Some(3420.0), Some((12, 1850.0))),
+            (logo700, Some(pack_a), base_recent, 180, Some(2180), Some(3610.0), Some(78.5), Some(45.10), Some(1850.0), Some((12, 0.0))),
+            (logo550, Some(pack_b), now - TimeDelta::hours(26), 360, Some(2450), Some(2120.4), Some(96.4), Some(21.85), Some(2850.0), Some((6, 0.0))),
+            (logo700, Some(pack_a), now - TimeDelta::hours(52), 325, Some(2210), Some(4015.2), Some(88.6), Some(44.10), Some(3560.0), Some((12, 0.0))),
+            (oxy3, Some(pack_c), now - TimeDelta::hours(78), 240, Some(3400), Some(890.0), Some(58.0), Some(14.90), Some(1180.0), Some((4, 0.0))),
+            (logo550, Some(pack_b), now - TimeDelta::hours(120), 345, Some(2410), Some(1980.0), Some(89.2), Some(22.05), Some(2710.0), None),
+            (logo700, Some(pack_a), now - TimeDelta::hours(240), 300, Some(2190), Some(3720.0), Some(82.0), Some(44.50), Some(3300.0), None),
+            (oxy3, None, now - TimeDelta::hours(800), 215, None, None, None, None, None, None),
         ];
 
-        for (model_id, battery_id, hours_ago, duration, max_rpm, max_power, charge_used) in flights {
-            let flown_at = now - TimeDelta::hours(hours_ago);
-            diesel::insert_into(flight::table)
+        for (
+            model_id,
+            battery_id,
+            flown_at,
+            duration,
+            max_rpm,
+            max_power,
+            max_current,
+            min_voltage,
+            charge_used,
+            telemetry_cfg,
+        ) in flights
+        {
+            let flight_id: i64 = diesel::insert_into(flight::table)
                 .values((
                     flight::model_id.eq(model_id),
                     flight::battery_id.eq(battery_id),
@@ -314,14 +340,95 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
                     flight::duration.eq(duration),
                     flight::max_rpm.eq(max_rpm),
                     flight::max_power.eq(max_power),
+                    flight::max_current.eq(max_current),
+                    flight::min_voltage.eq(min_voltage),
                     flight::charge_used.eq(charge_used),
                     flight::created_at.eq(flown_at),
                     flight::updated_at.eq(flown_at),
                 ))
-                .execute(conn)?;
+                .returning(flight::id)
+                .get_result(conn)?;
+
+            if let Some((cells, charge_offset)) = telemetry_cfg {
+                let target_rpm = max_rpm.unwrap_or(2100) as f64;
+                let peak_current = max_current.unwrap_or(80.0);
+                let total_charge = charge_used.unwrap_or(2000.0) - charge_offset;
+                seed_telemetry_points(
+                    conn,
+                    flight_id,
+                    flown_at,
+                    duration,
+                    cells,
+                    target_rpm,
+                    peak_current,
+                    charge_offset,
+                    total_charge.max(100.0),
+                )?;
+            }
         }
         Ok(())
     })
+}
+
+/// Insert realistic 1 Hz helicopter telemetry curves (spool-up, 3D load pulses,
+/// voltage sag, temperature rise, cumulative charge, and spool-down) for seeded flights.
+#[allow(clippy::too_many_arguments)]
+fn seed_telemetry_points(
+    conn: &mut SqliteConnection,
+    flight_id: i64,
+    start: chrono::NaiveDateTime,
+    duration_secs: i64,
+    cells: i64,
+    target_rpm: f64,
+    peak_current: f64,
+    charge_offset: f64,
+    charge_delta: f64,
+) -> Result<(), diesel::result::Error> {
+    let rest_v = cells as f64 * 4.15;
+    let end_v = cells as f64 * 3.75;
+    let steps = duration_secs.max(10);
+    let mut rows = Vec::with_capacity(steps as usize + 1);
+
+    for s in 0..=steps {
+        let f = s as f64 / steps as f64;
+        // Smooth spool-up (first 6%) and spool-down (last 6%).
+        let envelope = if f < 0.06 {
+            (f / 0.06).clamp(0.0, 1.0)
+        } else if f > 0.94 {
+            ((1.0 - f) / 0.06).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let maneuver = (s as f64 * 0.23).sin() * 0.35 + (s as f64 * 0.61).cos() * 0.20;
+        let load = (0.42 + maneuver).clamp(0.08, 1.0) * envelope;
+        let current = if s == 0 { 0.4 } else { 1.2 + load * (peak_current - 1.2) };
+        let sag = (current / peak_current.max(1.0)) * (cells as f64 * 0.22);
+        let voltage = (rest_v - (rest_v - end_v) * f - sag).max(cells as f64 * 3.3);
+        let headspeed = if s == 0 {
+            0
+        } else {
+            (target_rpm * envelope * (0.96 + 0.04 * (s as f64 * 0.17).cos())).round() as i64
+        };
+        let pwm = (envelope * (68.0 + 18.0 * load)).round().clamp(0.0, 100.0) as i64;
+        let temp = 28.0 + 24.0 * f + 2.5 * load;
+        let charge_used = charge_offset + charge_delta * f;
+
+        rows.push((
+            flight_telemetry_point::flight_id.eq(flight_id),
+            flight_telemetry_point::timestamp.eq(start + TimeDelta::seconds(s)),
+            flight_telemetry_point::current.eq((current * 10.0).round() / 10.0),
+            flight_telemetry_point::voltage.eq((voltage * 100.0).round() / 100.0),
+            flight_telemetry_point::charge_used.eq(charge_used.round()),
+            flight_telemetry_point::headspeed.eq(headspeed),
+            flight_telemetry_point::pwm.eq(pwm),
+            flight_telemetry_point::temp.eq((temp * 10.0).round() / 10.0),
+        ));
+    }
+
+    diesel::insert_into(flight_telemetry_point::table)
+        .values(&rows)
+        .execute(conn)?;
+    Ok(())
 }
 
 fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {

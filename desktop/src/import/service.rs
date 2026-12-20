@@ -348,12 +348,13 @@ pub fn parse_manual_date(input: &str) -> Option<NaiveDateTime> {
 /// Log one flight by hand (the manual-entry form): resolve-or-create the model by
 /// normalized name and insert the flight — no import row, mirroring the web's
 /// `POST /api/flights` (`ManualFlightForm.tsx`'s `resolveModelId` + create).
+/// Returns the newly created flight's id.
 pub fn create_manual_flight(
     config: &Config,
     model_name: &str,
     date: NaiveDateTime,
     duration_seconds: i64,
-) -> Result<(), ImportError> {
+) -> Result<i64, ImportError> {
     let name = model_name.trim();
     if name.is_empty() {
         return Err(ImportError::Pipeline("Model name is required".to_owned()));
@@ -386,7 +387,7 @@ pub fn create_manual_flight(
     };
 
     let now = Utc::now().naive_utc();
-    diesel::insert_into(flight::table)
+    let flight_id: i64 = diesel::insert_into(flight::table)
         .values((
             flight::model_id.eq(model_id),
             flight::date.eq(date),
@@ -394,8 +395,9 @@ pub fn create_manual_flight(
             flight::created_at.eq(now),
             flight::updated_at.eq(now),
         ))
-        .execute(&mut conn)?;
-    Ok(())
+        .returning(flight::id)
+        .get_result(&mut conn)?;
+    Ok(flight_id)
 }
 
 #[cfg(test)]

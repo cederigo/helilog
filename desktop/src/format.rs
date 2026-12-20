@@ -38,9 +38,37 @@ pub fn timestamp(value: NaiveDateTime) -> String {
         .to_string()
 }
 
+/// Stored UTC naive timestamps → local `"HH:MM:SS"` for telemetry chart axes and tooltips.
+pub fn time_hms(value: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&value)
+        .format("%H:%M:%S")
+        .to_string()
+}
+
+/// `formatOptional(cellsDetected, v => `${v}S`)`.
+pub fn cells(value: Option<i64>) -> String {
+    value.map(|v| format!("{v}S")).unwrap_or_else(em_dash)
+}
+
+/// `formatOptional(maxCurrent, v => v.toFixed(1) + " A")`.
+pub fn current(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.1} A")).unwrap_or_else(em_dash)
+}
+
+/// `formatOptional(minVoltage, v => v.toFixed(2) + " V")`.
+pub fn voltage(value: Option<f64>) -> String {
+    value.map(|v| format!("{v:.2} V")).unwrap_or_else(em_dash)
+}
+
 /// `formatOptional(maxRPM, v => v.toLocaleString() + " rpm")` — comma thousands, `"5,918 rpm"`.
 pub fn rpm(value: Option<i64>) -> String {
     let Some(value) = value else { return em_dash() };
+    format!("{} rpm", grouped_int(value))
+}
+
+/// Comma-grouped integer (JS `toLocaleString` for en/US style used by `rpm`).
+pub fn grouped_int(value: i64) -> String {
     let digits = value.unsigned_abs().to_string();
     let mut grouped = String::new();
     for (i, ch) in digits.chars().rev().enumerate() {
@@ -49,9 +77,12 @@ pub fn rpm(value: Option<i64>) -> String {
         }
         grouped.push(ch);
     }
-    let grouped: Vec<char> = grouped.chars().rev().collect();
-    let sign = if value < 0 { "-" } else { "" };
-    format!("{sign}{} rpm", grouped.into_iter().collect::<String>())
+    let grouped: String = grouped.chars().rev().collect();
+    if value < 0 {
+        format!("-{grouped}")
+    } else {
+        grouped
+    }
 }
 
 /// `formatOptional(maxPower, v => v.toFixed(1) + " W")`.

@@ -11,6 +11,7 @@ use crate::format;
 use crate::state::{DashboardData, DashboardLoad, Route, State};
 use crate::ui::button::{Variant, button};
 use crate::ui::card;
+use crate::ui::flight_detail::flight_detail_screen;
 use crate::ui::flight_table::flight_table;
 use crate::ui::import::import_screen;
 use crate::ui::nav::top_nav;
@@ -54,9 +55,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn screen(s: &State, p: &Palette) -> El {
     match s.route {
-        Route::Dashboard => dashboard(s, p),
-        Route::Import => import_screen(s, p),
-        _ => placeholder(s, p),
+        Route::Dashboard => dashboard(s, p).key("screen-dashboard"),
+        Route::FlightDetail(id) => flight_detail_screen(s, p).key(format!("screen-flight-{id}")),
+        Route::Import => import_screen(s, p).key("screen-import"),
+        _ => placeholder(s, p).key("screen-placeholder"),
     }
 }
 

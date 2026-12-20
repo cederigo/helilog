@@ -1,21 +1,27 @@
-//! Flights domain — `findRecent` ported from `apps/backend/src/flight/flight.prisma.ts`.
-//! The dashboard only ever needs the 5 most recent flights with their model ref, so
-//! this module is deliberately narrow (the full filtered/paginated list stays backend-
-//! side until the desktop grows its own flight list UI).
+//! Flights domain — ported from `apps/backend/src/flight/flight.prisma.ts`,
+//! `flight.service.ts`, and `flight-edit.service.ts`: recent flights for the
+//! dashboard, single-flight detail + telemetry, continuation merge suggestions,
+//! and merging flights of the same model.
 
-use chrono::NaiveDateTime;
+use std::collections::HashSet;
+
+use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
-use super::schema::{flight, model};
+use super::schema::{battery, flight, flight_telemetry_point, model};
 use super::DbError;
+use crate::db::batteries::Battery;
 use crate::db::models::ModelRef;
+use crate::import::metrics::{
+    ContinuationNext, ContinuationPrev, TelemetryMetricsPoint, count_spin_seconds, detect_cells,
+    is_continuation_flight, summarize_telemetry,
+};
 
 /// Number of recent flights the dashboard shows.
 const RECENT_LIMIT: i64 = 5;
 
 /// One row of the dashboard's recent-flight list: flight fields + model name.
-#[allow(dead_code)] // `id` isn't rendered yet; kept for row identity (backend parity).
 #[derive(Debug, Clone)]
 pub struct Flight {
     pub id: i64,
@@ -25,6 +31,43 @@ pub struct Flight {
     pub max_rpm: Option<i64>,
     pub charge_used: Option<f64>,
     pub model: ModelRef,
+}
+
+/// Full detail view of a single flight, mirroring `FlightService.getById`:
+/// flight columns + model + optional battery + resting-voltage `cells_detected`.
+#[derive(Debug, Clone)]
+pub struct FlightDetail {
+    pub id: i64,
+    pub model_id: i64,
+    pub date: NaiveDateTime,
+    pub duration: i64,
+    pub min_voltage: Option<f64>,
+    pub max_current: Option<f64>,
+    pub max_power: Option<f64>,
+    pub charge_used: Option<f64>,
+    pub max_rpm: Option<i64>,
+    pub model: ModelRef,
+    pub battery: Option<Battery>,
+    pub cells_detected: Option<i64>,
+}
+
+/// One persisted telemetry sample for a flight (`flight_telemetry_point`).
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryPoint {
+    pub timestamp: NaiveDateTime,
+    pub current: f64,
+    pub voltage: f64,
+    pub charge_used: f64,
+    pub headspeed: i64,
+    pub pwm: i64,
+    pub temp: f64,
+}
+
+impl TelemetryMetricsPoint for TelemetryPoint {
+    fn current(&self) -> f64 { self.current }
+    fn voltage(&self) -> f64 { self.voltage }
+    fn charge_used(&self) -> f64 { self.charge_used }
+    fn headspeed(&self) -> i64 { self.headspeed }
 }
 
 /// The 5 most recent flights, newest first, with their model reference.
@@ -62,6 +105,341 @@ pub fn find_recent(conn: &mut SqliteConnection) -> Result<Vec<Flight>, DbError> 
             },
         )
         .collect())
+}
+
+/// All telemetry points for `flight_id`, ordered chronologically (`timestamp ASC`).
+pub fn find_telemetry(
+    conn: &mut SqliteConnection,
+    flight_id: i64,
+) -> Result<Vec<TelemetryPoint>, DbError> {
+    let rows = flight_telemetry_point::table
+        .filter(flight_telemetry_point::flight_id.eq(flight_id))
+        .order_by(flight_telemetry_point::timestamp.asc())
+        .select((
+            flight_telemetry_point::timestamp,
+            flight_telemetry_point::current,
+            flight_telemetry_point::voltage,
+            flight_telemetry_point::charge_used,
+            flight_telemetry_point::headspeed,
+            flight_telemetry_point::pwm,
+            flight_telemetry_point::temp,
+        ))
+        .load::<(NaiveDateTime, f64, f64, f64, i64, i64, f64)>(conn)?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(timestamp, current, voltage, charge_used, headspeed, pwm, temp)| TelemetryPoint {
+                timestamp,
+                current,
+                voltage,
+                charge_used,
+                headspeed,
+                pwm,
+                temp,
+            },
+        )
+        .collect())
+}
+
+/// Load a flight's full detail record (with model, optional battery, and detected
+/// cell count) alongside its chronological telemetry points. Returns `Ok(None)` when
+/// no flight with `id` exists.
+pub fn find_detail(
+    conn: &mut SqliteConnection,
+    id: i64,
+) -> Result<Option<(FlightDetail, Vec<TelemetryPoint>)>, DbError> {
+    let row = flight::table
+        .filter(flight::id.eq(id))
+        .inner_join(model::table.on(flight::model_id.eq(model::id)))
+        .left_join(battery::table.on(flight::battery_id.eq(battery::id.nullable())))
+        .select((
+            flight::id,
+            flight::model_id,
+            flight::date,
+            flight::duration,
+            flight::min_voltage,
+            flight::max_current,
+            flight::max_power,
+            flight::charge_used,
+            flight::max_rpm,
+            model::id,
+            model::name,
+            battery::id.nullable(),
+            battery::name.nullable(),
+            battery::capacity.nullable(),
+            battery::cells.nullable(),
+            battery::import_id.nullable(),
+        ))
+        .first::<(
+            i64,
+            i64,
+            NaiveDateTime,
+            i64,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<i64>,
+            i64,
+            String,
+            Option<i64>,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+        )>(conn)
+        .optional()?;
+
+    let Some((
+        flight_id,
+        model_id,
+        date,
+        duration,
+        min_voltage,
+        max_current,
+        max_power,
+        charge_used,
+        max_rpm,
+        m_id,
+        m_name,
+        b_id,
+        b_name,
+        b_capacity,
+        b_cells,
+        b_import_id,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    let battery = match (b_id, b_name, b_capacity, b_cells) {
+        (Some(id), Some(name), Some(capacity), Some(cells)) => Some(Battery {
+            id,
+            name,
+            capacity,
+            cells,
+            import_id: b_import_id,
+        }),
+        _ => None,
+    };
+
+    let telemetry = find_telemetry(conn, flight_id)?;
+    let cells_detected = detect_cells(&telemetry);
+
+    Ok(Some((
+        FlightDetail {
+            id: flight_id,
+            model_id,
+            date,
+            duration,
+            min_voltage,
+            max_current,
+            max_power,
+            charge_used,
+            max_rpm,
+            model: ModelRef { id: m_id, name: m_name },
+            battery,
+            cells_detected,
+        },
+        telemetry,
+    )))
+}
+
+/// Whether the immediately-preceding same-model flight looks like the first half
+/// of `id` (same battery, brief motor-off pause). Port of
+/// `FlightEditService.mergeSuggestion` in `apps/backend/src/flight/flight-edit.service.ts`.
+pub fn merge_suggestion(conn: &mut SqliteConnection, id: i64) -> Result<Option<i64>, DbError> {
+    let current = flight::table
+        .filter(flight::id.eq(id))
+        .select((flight::id, flight::model_id, flight::date))
+        .first::<(i64, i64, NaiveDateTime)>(conn)
+        .optional()?;
+    let Some((_, model_id, date)) = current else {
+        return Err(DbError(format!("Flight {id} not found")));
+    };
+
+    let prev = flight::table
+        .filter(flight::model_id.eq(model_id))
+        .filter(flight::date.lt(date))
+        .order_by(flight::date.desc())
+        .select((flight::id, flight::charge_used))
+        .first::<(i64, Option<f64>)>(conn)
+        .optional()?;
+    let Some((prev_id, prev_charge_used)) = prev else {
+        return Ok(None);
+    };
+
+    let prev_last = flight_telemetry_point::table
+        .filter(flight_telemetry_point::flight_id.eq(prev_id))
+        .order_by(flight_telemetry_point::timestamp.desc())
+        .select(flight_telemetry_point::timestamp)
+        .first::<NaiveDateTime>(conn)
+        .optional()?;
+    let next_first = flight_telemetry_point::table
+        .filter(flight_telemetry_point::flight_id.eq(id))
+        .order_by(flight_telemetry_point::timestamp.asc())
+        .select((
+            flight_telemetry_point::timestamp,
+            flight_telemetry_point::charge_used,
+        ))
+        .first::<(NaiveDateTime, f64)>(conn)
+        .optional()?;
+
+    let (Some(prev_last_ts), Some((next_first_ts, next_first_charge))) = (prev_last, next_first)
+    else {
+        return Ok(None);
+    };
+
+    // Use the previous flight's stored aggregate rather than its raw last sample:
+    // a log can end with dead rows or a reconnected pack's reset counter.
+    let is_continuation = is_continuation_flight(
+        ContinuationPrev {
+            end_ms: prev_last_ts.and_utc().timestamp_millis(),
+            charge_used: prev_charge_used,
+        },
+        ContinuationNext {
+            start_ms: next_first_ts.and_utc().timestamp_millis(),
+            charge_used: next_first_charge,
+        },
+    );
+    Ok(is_continuation.then_some(prev_id))
+}
+
+/// Fold two or more flights of the same model into the earliest one, reassigning
+/// all telemetry points and recomputing duration + aggregate metrics while keeping
+/// absent channels `None`. Returns the surviving flight's id.
+///
+/// Port of `FlightEditService.merge` in `apps/backend/src/flight/flight-edit.service.ts`.
+pub fn merge_flights(conn: &mut SqliteConnection, ids: &[i64]) -> Result<i64, DbError> {
+    let mut unique_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for &id in ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    #[derive(Clone)]
+    struct MergeRow {
+        id: i64,
+        model_id: i64,
+        date: NaiveDateTime,
+        battery_id: Option<i64>,
+        min_voltage: Option<f64>,
+        max_current: Option<f64>,
+        max_power: Option<f64>,
+        max_rpm: Option<i64>,
+        charge_used: Option<f64>,
+    }
+
+    let raw_rows = flight::table
+        .filter(flight::id.eq_any(&unique_ids))
+        .select((
+            flight::id,
+            flight::model_id,
+            flight::date,
+            flight::battery_id,
+            flight::min_voltage,
+            flight::max_current,
+            flight::max_power,
+            flight::max_rpm,
+            flight::charge_used,
+        ))
+        .load::<(
+            i64,
+            i64,
+            NaiveDateTime,
+            Option<i64>,
+            Option<f64>,
+            Option<f64>,
+            Option<f64>,
+            Option<i64>,
+            Option<f64>,
+        )>(conn)?;
+
+    let mut rows: Vec<MergeRow> = raw_rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                model_id,
+                date,
+                battery_id,
+                min_voltage,
+                max_current,
+                max_power,
+                max_rpm,
+                charge_used,
+            )| MergeRow {
+                id,
+                model_id,
+                date,
+                battery_id,
+                min_voltage,
+                max_current,
+                max_power,
+                max_rpm,
+                charge_used,
+            },
+        )
+        .collect();
+
+    if let Some(&missing) = unique_ids.iter().find(|&&id| !rows.iter().any(|r| r.id == id)) {
+        return Err(DbError(format!("Flight {missing} not found")));
+    }
+    if rows.len() < 2 {
+        return Err(DbError("Select at least two flights to merge".to_owned()));
+    }
+    let first_model = rows[0].model_id;
+    if rows.iter().any(|r| r.model_id != first_model) {
+        return Err(DbError(
+            "Flights must belong to the same model to merge".to_owned(),
+        ));
+    }
+
+    rows.sort_by_key(|r| (r.date, r.id));
+    let survivor_id = rows[0].id;
+    let loser_ids: Vec<i64> = rows[1..].iter().map(|r| r.id).collect();
+    let battery_id = rows.iter().find_map(|r| r.battery_id);
+
+    let had_min_voltage = rows.iter().any(|r| r.min_voltage.is_some());
+    let had_max_current = rows.iter().any(|r| r.max_current.is_some());
+    let had_max_power = rows.iter().any(|r| r.max_power.is_some());
+    let had_max_rpm = rows.iter().any(|r| r.max_rpm.is_some());
+    let had_charge_used = rows.iter().any(|r| r.charge_used.is_some());
+
+    conn.transaction::<_, DbError, _>(|tx| {
+        diesel::update(
+            flight_telemetry_point::table.filter(flight_telemetry_point::flight_id.eq_any(&loser_ids)),
+        )
+        .set(flight_telemetry_point::flight_id.eq(survivor_id))
+        .execute(tx)?;
+
+        diesel::delete(flight::table.filter(flight::id.eq_any(&loser_ids))).execute(tx)?;
+
+        let points = find_telemetry(tx, survivor_id)?;
+        let duration = count_spin_seconds(&points);
+        let summary = summarize_telemetry(&points);
+        let now = Utc::now().naive_utc();
+
+        diesel::update(flight::table.filter(flight::id.eq(survivor_id)))
+            .set((
+                flight::battery_id.eq(battery_id),
+                flight::duration.eq(duration),
+                flight::min_voltage.eq(had_min_voltage.then_some(summary.min_voltage).flatten()),
+                flight::max_current.eq(had_max_current.then_some(summary.max_current).flatten()),
+                flight::max_power.eq(had_max_power.then_some(summary.max_power).flatten()),
+                flight::max_rpm.eq(had_max_rpm.then_some(summary.max_rpm).flatten()),
+                flight::charge_used.eq(had_charge_used.then_some(summary.charge_used).flatten()),
+                flight::updated_at.eq(now),
+            ))
+            .execute(tx)?;
+
+        Ok(())
+    })?;
+
+    Ok(survivor_id)
 }
 
 #[cfg(test)]
@@ -137,5 +515,150 @@ mod tests {
         let db = TempDb::new("flights-empty");
         let recent = find_recent(&mut db.connect()).expect("recent");
         assert!(recent.is_empty());
+    }
+
+    fn insert_point(
+        conn: &mut SqliteConnection,
+        flight_id: i64,
+        ts: NaiveDateTime,
+        current: f64,
+        voltage: f64,
+        charge_used: f64,
+        headspeed: i64,
+        pwm: i64,
+        temp: f64,
+    ) {
+        diesel::insert_into(flight_telemetry_point::table)
+            .values((
+                flight_telemetry_point::flight_id.eq(flight_id),
+                flight_telemetry_point::timestamp.eq(ts),
+                flight_telemetry_point::current.eq(current),
+                flight_telemetry_point::voltage.eq(voltage),
+                flight_telemetry_point::charge_used.eq(charge_used),
+                flight_telemetry_point::headspeed.eq(headspeed),
+                flight_telemetry_point::pwm.eq(pwm),
+                flight_telemetry_point::temp.eq(temp),
+            ))
+            .execute(conn)
+            .expect("insert telemetry point");
+    }
+
+    #[test]
+    fn find_detail_loads_model_battery_telemetry_and_cells() {
+        use crate::db::testutil::insert_battery;
+        use chrono::TimeDelta;
+
+        let db = TempDb::new("flight-detail");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Logo 700");
+        insert_battery(conn, 10, "SLS 5000 12S #1", 5000, 12);
+        let t0 = day(5);
+        insert_flight(conn, 1, 7, t0, 310, Some(3200.0), Some(10));
+        diesel::update(flight::table.filter(flight::id.eq(7)))
+            .set((
+                flight::min_voltage.eq(Some(44.2)),
+                flight::max_current.eq(Some(92.4)),
+                flight::max_power.eq(Some(4120.5)),
+                flight::max_rpm.eq(Some(2200)),
+            ))
+            .execute(conn)
+            .expect("update flight");
+        // Insert out of order to verify chronological sort.
+        insert_point(conn, 7, t0 + TimeDelta::seconds(2), 45.0, 46.8, 120.0, 2150, 75, 34.0);
+        insert_point(conn, 7, t0, 0.5, 49.2, 0.0, 0, 0, 28.0);
+
+        let (detail, points) = find_detail(conn, 7).expect("detail").expect("exists");
+        assert_eq!(detail.id, 7);
+        assert_eq!(detail.model, ModelRef { id: 1, name: "Logo 700".into() });
+        let bat = detail.battery.expect("battery");
+        assert_eq!(bat.id, 10);
+        assert_eq!(bat.name, "SLS 5000 12S #1");
+        assert_eq!(bat.capacity, 5000);
+        assert_eq!(bat.cells, 12);
+        assert_eq!(detail.cells_detected, Some(12));
+        assert_eq!(detail.min_voltage, Some(44.2));
+        assert_eq!(detail.max_current, Some(92.4));
+        assert_eq!(detail.max_power, Some(4120.5));
+        assert_eq!(detail.max_rpm, Some(2200));
+        assert_eq!(detail.charge_used, Some(3200.0));
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].timestamp, t0);
+        assert_eq!(points[1].timestamp, t0 + TimeDelta::seconds(2));
+
+        assert!(find_detail(conn, 999).expect("missing").is_none());
+    }
+
+    #[test]
+    fn merge_suggestion_and_merge_flights_fold_continuation_into_earliest() {
+        use crate::db::testutil::insert_battery;
+        use chrono::TimeDelta;
+
+        let db = TempDb::new("flight-merge");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Merge Heli");
+        insert_model(conn, 2, "Other Heli");
+        insert_battery(conn, 5, "Pack #1", 5000, 12);
+
+        let t0 = day(10);
+        // First half: ends at t0 + 10s, charge 1000 mAh, no battery yet.
+        insert_flight(conn, 1, 101, t0, 10, Some(1000.0), None);
+        diesel::update(flight::table.filter(flight::id.eq(101)))
+            .set((
+                flight::min_voltage.eq(Some(47.0)),
+                flight::max_current.eq(Some(40.0)),
+                flight::max_power.eq(Some(1880.0)),
+                flight::max_rpm.eq(None::<i64>), // absent channel stays null if both null
+            ))
+            .execute(conn)
+            .expect("update 101");
+        insert_point(conn, 101, t0, 0.5, 49.2, 0.0, 0, 0, 26.0);
+        insert_point(conn, 101, t0 + TimeDelta::seconds(5), 40.0, 47.0, 500.0, 2000, 70, 30.0);
+        insert_point(conn, 101, t0 + TimeDelta::seconds(10), 20.0, 48.0, 1000.0, 1900, 60, 32.0);
+
+        // Second half: 60s later, counter continues at 995 mAh (within tolerance), has battery.
+        let t1 = t0 + TimeDelta::seconds(70);
+        insert_flight(conn, 1, 102, t1, 5, Some(1800.0), Some(5));
+        diesel::update(flight::table.filter(flight::id.eq(102)))
+            .set((
+                flight::min_voltage.eq(Some(45.0)),
+                flight::max_current.eq(Some(60.0)),
+                flight::max_power.eq(Some(2700.0)),
+                flight::max_rpm.eq(None::<i64>),
+            ))
+            .execute(conn)
+            .expect("update 102");
+        insert_point(conn, 102, t1, 30.0, 46.5, 995.0, 2100, 72, 34.0);
+        insert_point(conn, 102, t1 + TimeDelta::seconds(5), 60.0, 45.0, 1800.0, 2200, 85, 38.0);
+
+        // Third flight on same model: 20 min later, counter reset to 0 → not a continuation.
+        let t2 = t1 + TimeDelta::minutes(20);
+        insert_flight(conn, 1, 103, t2, 10, Some(500.0), None);
+        insert_point(conn, 103, t2, 10.0, 49.2, 0.0, 2000, 60, 28.0);
+
+        // Flight on another model for validation check.
+        insert_flight(conn, 2, 201, t0, 10, None, None);
+
+        assert_eq!(merge_suggestion(conn, 101).expect("sugg 101"), None);
+        assert_eq!(merge_suggestion(conn, 102).expect("sugg 102"), Some(101));
+        assert_eq!(merge_suggestion(conn, 103).expect("sugg 103"), None);
+
+        // Rejects fewer than 2 or cross-model merges.
+        assert!(merge_flights(conn, &[101]).is_err());
+        assert!(merge_flights(conn, &[101, 201]).is_err());
+
+        // Merge 102 into 101 (pass out of order to verify earliest wins).
+        let survivor = merge_flights(conn, &[102, 101]).expect("merge");
+        assert_eq!(survivor, 101);
+        assert!(find_detail(conn, 102).expect("loser gone").is_none());
+
+        let (merged, pts) = find_detail(conn, 101).expect("survivor").expect("exists");
+        assert_eq!(pts.len(), 5);
+        assert_eq!(merged.duration, 4); // 4 spinning samples out of 5
+        assert_eq!(merged.battery.expect("inherited battery").id, 5);
+        assert_eq!(merged.min_voltage, Some(45.0));
+        assert_eq!(merged.max_current, Some(60.0));
+        assert_eq!(merged.max_power, Some(2700.0));
+        assert_eq!(merged.charge_used, Some(1800.0));
+        assert_eq!(merged.max_rpm, None); // stayed null since neither parent had it
     }
 }
