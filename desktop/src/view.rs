@@ -13,7 +13,9 @@ use crate::ui::button::{Variant, button};
 use crate::ui::card;
 use crate::ui::flight_detail::flight_detail_screen;
 use crate::ui::flight_table::flight_table;
+use crate::ui::flights_list::{flights_list_screen, flights_model_dropdown_overlay};
 use crate::ui::import::import_screen;
+use crate::ui::model_detail::model_detail_screen;
 use crate::ui::nav::top_nav;
 use crate::ui::palette;
 use crate::ui::theme::{self, Palette, H1, PARAGRAPH};
@@ -22,16 +24,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = palette();
     let [top, _, bottom, _] = cx.safe_area();
 
-    col()
+    let mut root = col()
         .w_full()
         .h_full()
         .fill(p.background)
         .pt(top)
-        .child(top_nav(&p))
-        .child(el().w_full().h(1.0).fill(p.border))
+        .child(top_nav(&p).key("top-nav"))
+        .child(el().w_full().h(1.0).fill(p.border).key("nav-sep"))
         // Only the content pane scrolls; the nav stays pinned like native app chrome.
         .child(
             col()
+                .key("content-scroll")
                 .w_full()
                 .grow(1.0)
                 .scroll(ScrollSpec::default())
@@ -50,13 +53,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .child(screen(s, &p)),
                         ),
                 ),
-        )
+        );
+
+    if let Some((backdrop, menu)) = flights_model_dropdown_overlay(s, &p) {
+        root = root.child(backdrop).child(menu);
+    }
+
+    root
 }
 
 fn screen(s: &State, p: &Palette) -> El {
     match s.route {
         Route::Dashboard => dashboard(s, p).key("screen-dashboard"),
+        Route::Flights => flights_list_screen(s, p).key("screen-flights"),
         Route::FlightDetail(id) => flight_detail_screen(s, p).key(format!("screen-flight-{id}")),
+        Route::ModelDetail(id) => model_detail_screen(s, p).key(format!("screen-model-{id}")),
         Route::Import => import_screen(s, p).key("screen-import"),
         _ => placeholder(s, p).key("screen-placeholder"),
     }
@@ -132,8 +143,16 @@ fn dashboard_ready(data: &DashboardData, p: &Palette) -> El {
                     .iter()
                     .enumerate()
                     .map(|(i, model)| {
-                        ranked_row(p, i + 1, &model.name, model.flight_count, Route::Models)
-                            .key(format!("model-{}", model.id))
+                        let model_id = model.id;
+                        card::rank_row(
+                            p,
+                            i + 1,
+                            card::link_name(p, &model.name)
+                                .key(format!("top-model-link-{model_id}"))
+                                .on_press(move |s: &mut State| s.open_model_detail(model_id)),
+                            &card::flights_caption(model.flight_count),
+                        )
+                        .key(format!("model-{model_id}"))
                     })
                     .collect(),
             )
@@ -214,11 +233,18 @@ fn recent_flights_card(flights: &[Flight], p: &Palette) -> El {
         flight_table(p, flights)
     };
 
+    let view_all_flights = text("View All")
+        .key("view-all-flights")
+        .font(theme::CAPTION)
+        .color(p.sky)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut State| s.open_flights());
+
     card::card(p, false)
         .child(card::card_header(
             p,
             "Recent Flights",
-            Some(view_all(p, Route::Flights)),
+            Some(view_all_flights),
         ))
         .child(body)
 }

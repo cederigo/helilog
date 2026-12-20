@@ -31,7 +31,7 @@
 //!   phase 1); the three saving flags are cross-checked, so two can never
 //!   overlap on the slot.
 //! - [`State::pipeline_done_queue`] — completion queue for all concurrent
-//!   phase-2 pipelines and re-imports ("Start again"/"Re-import"), keyed by
+//!   phase-2 pipelines and re-imports ("Resume"/"Re-import"), keyed by
 //!   monotonic `run_id` so a late completion from a stopped run can never clear
 //!   a newer run's cancel token on the same row.
 //! - [`State::stop_done_queue`] — completion queue for Stop confirmation writes,
@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune::{Latest, TextEdit, Tx, Waker};
 
 use crate::config::Config;
-use crate::db::{self, batteries, flights, stats};
+use crate::db::{self, batteries, flights, models, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::import::progress::{ImportProgressEvent, ProgressSink};
 use crate::import::service;
@@ -63,6 +63,7 @@ pub enum Route {
     Flights,
     FlightDetail(i64),
     Models,
+    ModelDetail(i64),
     Batteries,
     Import,
     Settings,
@@ -75,11 +76,45 @@ impl Route {
             Self::Flights => "Flights",
             Self::FlightDetail(_) => "Flight",
             Self::Models => "Models",
+            Self::ModelDetail(_) => "Model",
             Self::Batteries => "Batteries",
             Self::Import => "Import",
             Self::Settings => "Settings",
         }
     }
+}
+
+/// Everything the Flights list screen renders: the current page of flights plus
+/// the alphabetical list of models for the filter picker.
+pub struct FlightsListData {
+    pub page: flights::FlightPage,
+    pub models: Vec<models::ModelRef>,
+}
+
+/// Load state of the Flights list screen.
+#[derive(Default)]
+pub enum FlightsListLoad {
+    #[default]
+    Idle,
+    Loading,
+    Ready(FlightsListData),
+    Error(String),
+}
+
+/// Everything the Model Detail screen renders: the model record and its flights.
+pub struct ModelDetailData {
+    pub model: models::Model,
+    pub flights: Vec<flights::Flight>,
+}
+
+/// Load state of the Model Detail screen.
+#[derive(Default)]
+pub enum ModelDetailLoad {
+    #[default]
+    Idle,
+    Loading(i64),
+    Ready(ModelDetailData),
+    Error(String),
 }
 
 /// Everything the flight detail screen renders, bundled into one background
@@ -272,12 +307,37 @@ impl PipelineActionKind {
 
 pub struct State {
     pub route: Route,
-    /// Route to return to when pressing "← Back" on a detail screen.
+    /// Most recent route to return to when pressing "← Back" on a detail screen.
     pub route_return: Route,
+    /// Multi-step back-navigation stack (mirrors React Router's `navigate(-1)`).
+    nav_history: Vec<Route>,
     pub config: Config,
     pub dashboard: DashboardLoad,
     /// Dedicated slot for the dashboard fetch (latest-wins is per slot).
     pub dashboard_latest: Latest<Result<DashboardData, String>>,
+
+    // -- Flights list screen -------------------------------------------------
+    pub flights_list: FlightsListLoad,
+    pub flights_search: TextEdit,
+    flights_applied_search: String,
+    pub flights_model_filter: Option<i64>,
+    pub flights_model_menu_open: bool,
+    pub flights_sort_by: flights::FlightSortColumn,
+    pub flights_sort_order: flights::FlightSortOrder,
+    pub flights_page: i64,
+    /// Dedicated slot for loading the paginated Flights list + model filter options.
+    pub flights_list_latest: Latest<Result<FlightsListData, String>>,
+
+    // -- Model detail screen -------------------------------------------------
+    pub model_detail: ModelDetailLoad,
+    pub model_rename_editing: bool,
+    pub model_rename_input: TextEdit,
+    pub model_rename_busy: bool,
+    pub model_rename_error: Option<String>,
+    /// Dedicated slot for loading a model's details and flights.
+    pub model_detail_latest: Latest<(i64, Result<ModelDetailData, String>)>,
+    /// Dedicated slot for renaming a model.
+    pub model_rename_latest: Latest<(i64, Result<models::Model, String>)>,
 
     // -- Flight detail screen ------------------------------------------------
     pub flight_detail: FlightDetailLoad,
@@ -378,9 +438,26 @@ impl State {
         Self {
             route: Route::default(),
             route_return: Route::Dashboard,
+            nav_history: Vec::new(),
             config,
             dashboard: DashboardLoad::default(),
             dashboard_latest: Latest::default(),
+            flights_list: FlightsListLoad::default(),
+            flights_search: TextEdit::default(),
+            flights_applied_search: String::new(),
+            flights_model_filter: None,
+            flights_model_menu_open: false,
+            flights_sort_by: flights::FlightSortColumn::Date,
+            flights_sort_order: flights::FlightSortOrder::Desc,
+            flights_page: 1,
+            flights_list_latest: Latest::default(),
+            model_detail: ModelDetailLoad::default(),
+            model_rename_editing: false,
+            model_rename_input: TextEdit::default(),
+            model_rename_busy: false,
+            model_rename_error: None,
+            model_detail_latest: Latest::default(),
+            model_rename_latest: Latest::default(),
             flight_detail: FlightDetailLoad::default(),
             flight_chart: TelemetryChartState::default(),
             confirm_merge: false,
@@ -455,14 +532,326 @@ impl State {
         });
     }
 
+    // -- Navigation helpers --------------------------------------------------
+
+    /// Navigate to a top-level route (from the top nav bar), clearing back history.
+    pub fn navigate_top_level(&mut self, target: Route) {
+        self.nav_history.clear();
+        self.route_return = Route::Dashboard;
+        self.flights_model_menu_open = false;
+        self.route = target;
+        if target == Route::Flights {
+            self.refresh_flights_list();
+        }
+    }
+
+    fn push_history(&mut self, from: Route) {
+        if self.nav_history.last().copied() != Some(from) {
+            self.nav_history.push(from);
+        }
+        self.route_return = self.nav_history.last().copied().unwrap_or(Route::Dashboard);
+    }
+
+    fn pop_history(&mut self) -> Route {
+        let target = self.nav_history.pop().unwrap_or(Route::Dashboard);
+        self.route_return = self.nav_history.last().copied().unwrap_or(Route::Dashboard);
+        target
+    }
+
+    /// Re-trigger a background refresh when returning to a screen whose data may
+    /// have changed (e.g. a renamed model or merged flight).
+    fn navigate_to_restored(&mut self, target: Route) {
+        self.route = target;
+        match target {
+            Route::Dashboard => self.ensure_dashboard_started(),
+            Route::Flights => self.refresh_flights_list(),
+            Route::ModelDetail(id) => self.refresh_model_detail(id),
+            Route::FlightDetail(id) => self.refresh_flight_detail(id),
+            _ => {}
+        }
+    }
+
+    // -- Flights list screen -------------------------------------------------
+
+    /// Open the "View All Flights" screen and fetch the current page + model options.
+    pub fn open_flights(&mut self) {
+        if self.route != Route::Flights {
+            let prev = self.route;
+            self.push_history(prev);
+        }
+        self.flights_model_menu_open = false;
+        self.route = Route::Flights;
+        self.refresh_flights_list();
+    }
+
+    /// True when any search text or model filter is active on the Flights list.
+    pub fn flights_has_filters(&self) -> bool {
+        !self.flights_search.text.trim().is_empty() || self.flights_model_filter.is_some()
+    }
+
+    /// Update the model filter on the Flights list (resets pagination to page 1).
+    pub fn set_flights_model_filter(&mut self, model_id: Option<i64>) {
+        self.flights_model_menu_open = false;
+        if self.flights_model_filter == model_id {
+            return;
+        }
+        self.flights_model_filter = model_id;
+        self.flights_page = 1;
+        self.refresh_flights_list();
+    }
+
+    /// Toggle or switch the sort column on the Flights list (resets pagination to page 1).
+    pub fn toggle_flights_sort(&mut self, column: flights::FlightSortColumn) {
+        if self.flights_sort_by == column {
+            self.flights_sort_order = match self.flights_sort_order {
+                flights::FlightSortOrder::Asc => flights::FlightSortOrder::Desc,
+                flights::FlightSortOrder::Desc => flights::FlightSortOrder::Asc,
+            };
+        } else {
+            self.flights_sort_by = column;
+            self.flights_sort_order = flights::FlightSortOrder::Desc;
+        }
+        self.flights_page = 1;
+        self.refresh_flights_list();
+    }
+
+    /// Jump to a specific 1-based page of the Flights list.
+    pub fn set_flights_page(&mut self, page: i64) {
+        let target = page.max(1);
+        if self.flights_page == target {
+            return;
+        }
+        self.flights_page = target;
+        self.refresh_flights_list();
+    }
+
+    /// Reset all filters and return to page 1 on the Flights list.
+    pub fn clear_flights_filters(&mut self) {
+        self.flights_search.text.clear();
+        self.flights_applied_search.clear();
+        self.flights_model_filter = None;
+        self.flights_model_menu_open = false;
+        self.flights_page = 1;
+        self.refresh_flights_list();
+    }
+
+    /// Ensure the Flights list is fetched when on `Route::Flights`, and react to
+    /// live edits in the search input.
+    pub fn ensure_flights_list_synced(&mut self) {
+        if self.route != Route::Flights {
+            return;
+        }
+        if self.flights_search.text != self.flights_applied_search {
+            self.flights_applied_search = self.flights_search.text.clone();
+            self.flights_page = 1;
+            self.refresh_flights_list();
+        } else if matches!(self.flights_list, FlightsListLoad::Idle) {
+            self.refresh_flights_list();
+        }
+    }
+
+    /// (Re)fetch the current page of flights and the alphabetical model filter options.
+    /// Keeps existing `Ready` data visible while fetching (`keepPreviousData`).
+    pub fn refresh_flights_list(&mut self) {
+        let db_path = self.config.db_path.clone();
+        if !matches!(self.flights_list, FlightsListLoad::Ready(_)) {
+            self.flights_list = FlightsListLoad::Loading;
+        }
+        let query = flights::FlightListQuery {
+            search: self.flights_search.text.clone(),
+            model_id: self.flights_model_filter,
+            sort_by: self.flights_sort_by,
+            sort_order: self.flights_sort_order,
+            page: self.flights_page,
+            limit: flights::DEFAULT_PAGE_SIZE,
+        };
+        self.flights_list_latest.request(query, move |query| {
+            let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+            let page = flights::find_page(&mut conn, &query).map_err(|err| err.to_string())?;
+            let models = models::find_all(&mut conn).map_err(|err| err.to_string())?;
+            Ok(FlightsListData { page, models })
+        });
+    }
+
+    fn refresh_flights_list_if_loaded(&mut self) {
+        if !matches!(self.flights_list, FlightsListLoad::Idle) {
+            self.refresh_flights_list();
+        }
+    }
+
+    fn apply_flights_list(&mut self, result: Result<FlightsListData, String>) -> bool {
+        match result {
+            Ok(data) => {
+                self.flights_page = data.page.page;
+                self.flights_list = FlightsListLoad::Ready(data);
+            }
+            Err(err) => {
+                self.flights_list = FlightsListLoad::Error(err);
+            }
+        }
+        true
+    }
+
+    // -- Model detail screen -------------------------------------------------
+
+    /// Open a model's detail screen and fetch its record and flights.
+    pub fn open_model_detail(&mut self, id: i64) {
+        if !matches!(self.route, Route::ModelDetail(_)) {
+            let prev = self.route;
+            self.push_history(prev);
+        }
+        self.flights_model_menu_open = false;
+        self.route = Route::ModelDetail(id);
+        self.model_rename_editing = false;
+        self.model_rename_error = None;
+        self.refresh_model_detail(id);
+    }
+
+    /// Return from the model detail screen to the previous route.
+    pub fn model_detail_back(&mut self) {
+        self.model_rename_editing = false;
+        self.model_rename_error = None;
+        let target = self.pop_history();
+        let target = if matches!(target, Route::ModelDetail(_)) {
+            Route::Dashboard
+        } else {
+            target
+        };
+        self.navigate_to_restored(target);
+    }
+
+    /// (Re)fetch the model record and all of its flights from the local db.
+    pub fn refresh_model_detail(&mut self, id: i64) {
+        let db_path = self.config.db_path.clone();
+        let keep_visible = matches!(
+            &self.model_detail,
+            ModelDetailLoad::Ready(data) if data.model.id == id
+        );
+        if !keep_visible {
+            self.model_detail = ModelDetailLoad::Loading(id);
+        }
+        self.model_detail_latest.request(id, move |model_id| {
+            let outcome = (|| -> Result<ModelDetailData, String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                let Some(model) =
+                    models::find_by_id(&mut conn, model_id).map_err(|err| err.to_string())?
+                else {
+                    return Err(format!("Model {model_id} not found"));
+                };
+                let flights =
+                    flights::find_by_model(&mut conn, model_id).map_err(|err| err.to_string())?;
+                Ok(ModelDetailData { model, flights })
+            })();
+            (model_id, outcome)
+        });
+    }
+
+    /// Enter inline rename mode for the currently displayed model.
+    pub fn start_model_rename(&mut self) {
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        self.model_rename_input = TextEdit::new(&data.model.name);
+        self.model_rename_editing = true;
+        self.model_rename_error = None;
+    }
+
+    /// Exit inline rename mode without saving.
+    pub fn cancel_model_rename(&mut self) {
+        self.model_rename_editing = false;
+        self.model_rename_error = None;
+    }
+
+    /// True when the rename input is non-empty, changed, and not currently saving.
+    pub fn model_rename_can_submit(&self) -> bool {
+        if self.model_rename_busy {
+            return false;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return false;
+        };
+        let trimmed = self.model_rename_input.text.trim();
+        !trimmed.is_empty() && trimmed != data.model.name
+    }
+
+    /// Persist the model's new name (background), checking normalized-name uniqueness.
+    pub fn submit_model_rename(&mut self) {
+        if self.model_rename_busy {
+            return;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        let model_id = data.model.id;
+        let new_name = self.model_rename_input.text.trim().to_owned();
+        if new_name.is_empty() {
+            self.model_rename_error = Some("Model name cannot be empty".to_owned());
+            return;
+        }
+        if new_name == data.model.name {
+            self.model_rename_editing = false;
+            self.model_rename_error = None;
+            return;
+        }
+        let db_path = self.config.db_path.clone();
+        self.model_rename_busy = true;
+        self.model_rename_error = None;
+        self.model_rename_latest.request((model_id, new_name), move |(id, name)| {
+            let outcome = (|| -> Result<models::Model, String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                models::rename(&mut conn, id, &name).map_err(|err| err.to_string())
+            })();
+            (id, outcome)
+        });
+    }
+
+    fn apply_model_detail(&mut self, (id, result): (i64, Result<ModelDetailData, String>)) -> bool {
+        if self.route != Route::ModelDetail(id) {
+            return false;
+        }
+        self.model_detail = match result {
+            Ok(data) => ModelDetailLoad::Ready(data),
+            Err(err) => ModelDetailLoad::Error(err),
+        };
+        true
+    }
+
+    fn apply_model_rename(&mut self, (id, result): (i64, Result<models::Model, String>)) -> bool {
+        self.model_rename_busy = false;
+        match result {
+            Ok(updated) => {
+                self.model_rename_editing = false;
+                self.model_rename_error = None;
+                if let ModelDetailLoad::Ready(data) = &mut self.model_detail
+                    && data.model.id == id
+                {
+                    data.model = updated.clone();
+                    for flight in &mut data.flights {
+                        flight.model.name = updated.name.clone();
+                    }
+                }
+                self.refresh_dashboard();
+                self.refresh_flights_list_if_loaded();
+            }
+            Err(err) => {
+                if self.route == Route::ModelDetail(id) {
+                    self.model_rename_error = Some(err);
+                }
+            }
+        }
+        true
+    }
+
     // -- Flight detail screen ------------------------------------------------
 
     /// Open a flight's detail screen and fetch its record, telemetry, and merge
     /// suggestion from the local db.
     pub fn open_flight_detail(&mut self, id: i64) {
         if !matches!(self.route, Route::FlightDetail(_)) {
-            self.route_return = self.route;
+            let prev = self.route;
+            self.push_history(prev);
         }
+        self.flights_model_menu_open = false;
         self.route = Route::FlightDetail(id);
         self.confirm_merge = false;
         self.merge_error = None;
@@ -474,12 +863,13 @@ impl State {
     pub fn flight_detail_back(&mut self) {
         self.confirm_merge = false;
         self.merge_error = None;
-        let target = if matches!(self.route_return, Route::FlightDetail(_)) {
+        let target = self.pop_history();
+        let target = if matches!(target, Route::FlightDetail(_)) {
             Route::Dashboard
         } else {
-            self.route_return
+            target
         };
-        self.route = target;
+        self.navigate_to_restored(target);
     }
 
     /// (Re)fetch the flight detail, telemetry points, and continuation merge suggestion.
@@ -553,6 +943,7 @@ impl State {
         match result {
             Ok(survivor_id) => {
                 self.refresh_dashboard();
+                self.refresh_flights_list_if_loaded();
                 self.open_flight_detail(survivor_id);
             }
             Err(err) => {
@@ -660,7 +1051,7 @@ impl State {
         self.running_cancels.contains_key(&import_id)
     }
 
-    /// "Start again" / "Re-import" a history row (background, non-VBar): delete
+    /// "Resume" / "Re-import" a history row (background, non-VBar): delete
     /// its entities, reset the row and re-run the pipeline on the saved raw
     /// files. The row flips to `running` optimistically (the reset lands a
     /// moment later inside the request), and the run gets a cancel token so
@@ -911,7 +1302,7 @@ impl State {
         });
     }
 
-    /// Flip a history row to `running` optimistically (re-import "Start again" /
+    /// Flip a history row to `running` optimistically (re-import "Resume" /
     /// "Re-import"): the row's live **Stop** is available right away, and the
     /// dispatched work's reset brings the db row in line a moment later. Events
     /// queued by the row's *previous* run are dropped so they never leak into
@@ -964,6 +1355,7 @@ impl State {
                         self.manual_seconds.text.clear();
                         self.go_step(ImportStep::Chooser);
                         self.refresh_dashboard();
+                        self.refresh_flights_list_if_loaded();
                         self.open_flight_detail(flight_id);
                     }
                     Err(err) => self.import_error = Some(err),
@@ -1038,6 +1430,7 @@ impl State {
                 self.clear_cancel_if_matching(import_id, run_id);
                 // Partial flights persisted before the stop should reflect on the dashboard.
                 self.refresh_dashboard();
+                self.refresh_flights_list_if_loaded();
             }
             // The `stopped` write failed — the row is still running, so
             // keep it stoppable and surface the error.
@@ -1061,6 +1454,7 @@ impl State {
         // Refresh history and dashboard so both reflect the cascaded delete.
         self.refresh_history();
         self.refresh_dashboard();
+        self.refresh_flights_list_if_loaded();
         true
     }
 
@@ -1113,6 +1507,7 @@ impl State {
         }
         self.refresh_history();
         self.refresh_dashboard();
+        self.refresh_flights_list_if_loaded();
     }
 
     fn drain_pipeline_completions(&mut self) -> bool {
@@ -1211,6 +1606,7 @@ impl State {
 /// snapshots; returns whether the view should re-render.
 pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     state.ensure_dashboard_started();
+    state.ensure_flights_list_synced();
     let mut changed = false;
     if let Some(result) = state.dashboard_latest.take() {
         state.dashboard = match result {
@@ -1218,6 +1614,15 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
             Err(err) => DashboardLoad::Error(err),
         };
         changed = true;
+    }
+    if let Some(outcome) = state.flights_list_latest.take() {
+        changed |= state.apply_flights_list(outcome);
+    }
+    if let Some(outcome) = state.model_detail_latest.take() {
+        changed |= state.apply_model_detail(outcome);
+    }
+    if let Some(outcome) = state.model_rename_latest.take() {
+        changed |= state.apply_model_rename(outcome);
     }
     if let Some(outcome) = state.flight_detail_latest.take() {
         changed |= state.apply_flight_detail(outcome);
@@ -1633,5 +2038,107 @@ mod tests {
 
         chart.reset_zoom();
         assert!(!chart.is_zoomed());
+    }
+
+    #[test]
+    fn multi_step_back_navigation_and_flights_filters_work() {
+        use super::{ModelDetailLoad, Route};
+        use crate::db::flights::{FlightSortColumn, FlightSortOrder};
+
+        let (_db, mut s) = state_on("multi-nav");
+        s.route = Route::Dashboard;
+
+        // Dashboard -> Flights -> ModelDetail(3) -> FlightDetail(9)
+        s.open_flights();
+        assert_eq!(s.route, Route::Flights);
+        s.open_model_detail(3);
+        assert_eq!(s.route, Route::ModelDetail(3));
+        assert!(matches!(s.model_detail, ModelDetailLoad::Loading(3)));
+        s.open_flight_detail(9);
+        assert_eq!(s.route, Route::FlightDetail(9));
+
+        // Unwind back step by step.
+        s.flight_detail_back();
+        assert_eq!(s.route, Route::ModelDetail(3));
+        s.model_detail_back();
+        assert_eq!(s.route, Route::Flights);
+
+        // Stale model detail landing is ignored once we've left ModelDetail(3).
+        assert!(!s.apply_model_detail((3, Err("stale".to_owned()))));
+
+        // Sort + filter state resets page to 1.
+        s.flights_page = 3;
+        s.set_flights_model_filter(Some(2));
+        assert_eq!(s.flights_page, 1);
+        assert_eq!(s.flights_model_filter, Some(2));
+        assert!(s.flights_has_filters());
+
+        s.flights_page = 2;
+        s.toggle_flights_sort(FlightSortColumn::Date);
+        assert_eq!(s.flights_page, 1);
+        assert_eq!(s.flights_sort_by, FlightSortColumn::Date);
+        assert_eq!(s.flights_sort_order, FlightSortOrder::Asc);
+
+        s.toggle_flights_sort(FlightSortColumn::Duration);
+        assert_eq!(s.flights_sort_by, FlightSortColumn::Duration);
+        assert_eq!(s.flights_sort_order, FlightSortOrder::Desc);
+
+        s.flights_search.text = "logo".to_owned();
+        s.clear_flights_filters();
+        assert!(!s.flights_has_filters());
+        assert_eq!(s.flights_page, 1);
+    }
+
+    #[test]
+    fn model_rename_applies_update_and_surfaces_errors() {
+        use super::{ModelDetailData, ModelDetailLoad, Route};
+        use crate::db::models::Model;
+
+        let (_db, mut s) = state_on("model-rename-state");
+        s.route = Route::ModelDetail(5);
+        s.model_detail = ModelDetailLoad::Ready(ModelDetailData {
+            model: Model {
+                id: 5,
+                name: "logo700".to_owned(),
+                maintenance_interval: Some(20.0),
+                last_maintenance: None,
+                import_id: None,
+            },
+            flights: Vec::new(),
+        });
+
+        s.start_model_rename();
+        assert!(s.model_rename_editing);
+        assert_eq!(s.model_rename_input.text, "logo700");
+        assert!(!s.model_rename_can_submit(), "unchanged name cannot submit");
+
+        s.model_rename_input.text = "Logo 700".to_owned();
+        assert!(s.model_rename_can_submit());
+
+        // Error keeps edit mode open with the message visible.
+        s.model_rename_busy = true;
+        s.apply_model_rename((5, Err("conflict".to_owned())));
+        assert!(!s.model_rename_busy);
+        assert!(s.model_rename_editing);
+        assert_eq!(s.model_rename_error.as_deref(), Some("conflict"));
+
+        // Success updates the ready model, closes edit mode, and refreshes dashboard.
+        s.model_rename_busy = true;
+        s.apply_model_rename((
+            5,
+            Ok(Model {
+                id: 5,
+                name: "Logo 700".to_owned(),
+                maintenance_interval: Some(20.0),
+                last_maintenance: None,
+                import_id: None,
+            }),
+        ));
+        assert!(!s.model_rename_editing);
+        assert_eq!(s.model_rename_error, None);
+        let ModelDetailLoad::Ready(data) = &s.model_detail else {
+            panic!("expected ready model");
+        };
+        assert_eq!(data.model.name, "Logo 700");
     }
 }

@@ -5,7 +5,7 @@
 //! The web's progress and result screens have **no counterpart** here — the
 //! history table *is* the progress UI: a running row streams its message /
 //! processed / total through the pushed progress events until it flips to counts
-//! or an error, and every row carries its own actions (Stop / Start again /
+//! or an error, and every row carries its own actions (Stop / Resume /
 //! Re-import / Delete).
 //!
 //! The screens are pure views over [`crate::state::State`]; every mutation goes
@@ -376,7 +376,7 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
 ///
 /// - **running** → **Stop** (cooperative cancellation; the row flips to
 ///   `stopped` optimistically and the pipeline unwinds at its next checkpoint).
-/// - **stopped / error** → **Start again** (re-runs the pipeline; VBar rows
+/// - **stopped / error** → **Resume** (re-runs the pipeline; VBar rows
 ///   re-prompt for credentials) + **Delete**.
 /// - **complete** → **Re-import** + **Delete**.
 ///
@@ -448,7 +448,7 @@ fn history_actions(
         ImportStatus::Stopped | ImportStatus::Error => {
             actions = actions.child(
                 text_link(
-                    "Start again",
+                    "Resume",
                     p.foreground,
                     can_restart,
                     move |s: &mut State| {

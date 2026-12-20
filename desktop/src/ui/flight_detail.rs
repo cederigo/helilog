@@ -167,6 +167,14 @@ fn details_card(flight: &FlightDetail, p: &Palette) -> El {
         None => value_text(p, "—"),
     };
 
+    let model_id = flight.model_id;
+    let model_val = text(model_name)
+        .font(BODY_MEDIUM)
+        .color(p.sky)
+        .cursor(Cursor::Pointer)
+        .key("flight-model-link")
+        .on_press(move |s: &mut State| s.open_model_detail(model_id));
+
     let grid_rows = col()
         .w_full()
         .px(24.0)
@@ -177,7 +185,7 @@ fn details_card(flight: &FlightDetail, p: &Palette) -> El {
             detail_item(p, "Duration", value_text(p, &format::duration(flight.duration))),
         ))
         .child(detail_pair(
-            detail_item(p, "Model", value_text(p, &model_name)),
+            detail_item(p, "Model", model_val),
             detail_item(
                 p,
                 "Cells (detected)",

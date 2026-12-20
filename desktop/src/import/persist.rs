@@ -26,16 +26,8 @@ use super::ImportError;
 use crate::db::schema::{battery, flight, flight_telemetry_point, model};
 use crate::db::DbError;
 
-/// Canonical key for comparing model names — mirrors the backend's
-/// `normalizeModelName` (`apps/backend/src/model/model.name.ts`): lowercased,
-/// everything that is not `a-z0-9` stripped. Names that differ only by case,
-/// whitespace, or punctuation collapse to the same key.
-pub fn normalize_model_name(name: &str) -> String {
-    name.to_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
-}
+/// Canonical model-name normalization lives in [`crate::db::models`].
+pub use crate::db::models::normalize_model_name;
 
 /// What [`persist_parsed_import`] wrote — for tests and progress logging.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

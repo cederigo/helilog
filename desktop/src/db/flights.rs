@@ -12,7 +12,7 @@ use diesel::sqlite::SqliteConnection;
 use super::schema::{battery, flight, flight_telemetry_point, model};
 use super::DbError;
 use crate::db::batteries::Battery;
-use crate::db::models::ModelRef;
+use crate::db::models::{ModelRef, normalize_model_name};
 use crate::import::metrics::{
     ContinuationNext, ContinuationPrev, TelemetryMetricsPoint, count_spin_seconds, detect_cells,
     is_continuation_flight, summarize_telemetry,
@@ -20,6 +20,59 @@ use crate::import::metrics::{
 
 /// Number of recent flights the dashboard shows.
 const RECENT_LIMIT: i64 = 5;
+
+/// Default page size for the paginated Flights list (matches `FlightList.tsx`).
+pub const DEFAULT_PAGE_SIZE: i64 = 25;
+
+/// Sortable columns in the Flights list (`FlightSortColumn` in `FlightTable.tsx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlightSortColumn {
+    #[default]
+    Date,
+    Duration,
+}
+
+/// Sort direction for the Flights list (`FlightSortOrder` in `FlightTable.tsx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlightSortOrder {
+    Asc,
+    #[default]
+    Desc,
+}
+
+/// Filter, sort, and pagination parameters for [`find_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlightListQuery {
+    pub search: String,
+    pub model_id: Option<i64>,
+    pub sort_by: FlightSortColumn,
+    pub sort_order: FlightSortOrder,
+    pub page: i64,
+    pub limit: i64,
+}
+
+impl Default for FlightListQuery {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            model_id: None,
+            sort_by: FlightSortColumn::Date,
+            sort_order: FlightSortOrder::Desc,
+            page: 1,
+            limit: DEFAULT_PAGE_SIZE,
+        }
+    }
+}
+
+/// One page of flights plus pagination metadata (mirrors `GET /api/flights`).
+#[derive(Debug, Clone)]
+pub struct FlightPage {
+    pub flights: Vec<Flight>,
+    pub total: i64,
+    pub page: i64,
+    pub limit: i64,
+    pub total_pages: i64,
+}
 
 /// One row of the dashboard's recent-flight list: flight fields + model name.
 #[derive(Debug, Clone)]
@@ -93,18 +146,169 @@ pub fn find_recent(conn: &mut SqliteConnection) -> Result<Vec<Flight>, DbError> 
 
     Ok(rows
         .into_iter()
-        .map(
-            |(id, date, duration, max_power, max_rpm, charge_used, model_id, model_name)| Flight {
-                id,
-                date,
-                duration,
-                max_power,
-                max_rpm,
-                charge_used,
-                model: ModelRef { id: model_id, name: model_name },
-            },
-        )
+        .map(map_flight_row)
         .collect())
+}
+
+type FlightRowTuple = (
+    i64,
+    NaiveDateTime,
+    i64,
+    Option<f64>,
+    Option<i64>,
+    Option<f64>,
+    i64,
+    String,
+);
+
+fn map_flight_row(
+    (id, date, duration, max_power, max_rpm, charge_used, model_id, model_name): FlightRowTuple,
+) -> Flight {
+    Flight {
+        id,
+        date,
+        duration,
+        max_power,
+        max_rpm,
+        charge_used,
+        model: ModelRef { id: model_id, name: model_name },
+    }
+}
+
+/// All flights belonging to a single model, newest first (for the Model Detail screen).
+pub fn find_by_model(conn: &mut SqliteConnection, model_id: i64) -> Result<Vec<Flight>, DbError> {
+    let rows = flight::table
+        .inner_join(model::table.on(flight::model_id.eq(model::id)))
+        .filter(flight::model_id.eq(model_id))
+        .order_by((flight::date.desc(), flight::id.desc()))
+        .select((
+            flight::id,
+            flight::date,
+            flight::duration,
+            flight::max_power,
+            flight::max_rpm,
+            flight::charge_used,
+            model::id,
+            model::name,
+        ))
+        .load::<FlightRowTuple>(conn)?;
+
+    Ok(rows.into_iter().map(map_flight_row).collect())
+}
+
+/// Paginated, filterable, sortable list of flights (port of `PrismaFlightRepository.findMany`
+/// and `FlightService.list`).
+pub fn find_page(
+    conn: &mut SqliteConnection,
+    query: &FlightListQuery,
+) -> Result<FlightPage, DbError> {
+    let limit = query.limit.max(1);
+    let requested_page = query.page.max(1);
+    let search_trimmed = query.search.trim();
+
+    // Resolve model-name search against the model table so search works both on
+    // raw substring (case-insensitive, matching the backend) and normalized keys
+    // (e.g. searching "logo700" finds "Logo 700").
+    let search_model_ids: Option<Vec<i64>> = if search_trimmed.is_empty() {
+        None
+    } else {
+        let needle_lower = search_trimmed.to_lowercase();
+        let needle_norm = normalize_model_name(search_trimmed);
+        let all_models = model::table
+            .select((model::id, model::name))
+            .load::<(i64, String)>(conn)?;
+        let matched: Vec<i64> = all_models
+            .into_iter()
+            .filter(|(id, name)| {
+                if let Some(target_id) = query.model_id
+                    && *id != target_id
+                {
+                    return false;
+                }
+                name.to_lowercase().contains(&needle_lower)
+                    || (!needle_norm.is_empty()
+                        && normalize_model_name(name).contains(&needle_norm))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        if matched.is_empty() {
+            return Ok(FlightPage {
+                flights: Vec::new(),
+                total: 0,
+                page: 1,
+                limit,
+                total_pages: 0,
+            });
+        }
+        Some(matched)
+    };
+
+    let mut count_q = flight::table.into_boxed();
+    if let Some(model_id) = query.model_id {
+        count_q = count_q.filter(flight::model_id.eq(model_id));
+    }
+    if let Some(ref matched_ids) = search_model_ids {
+        count_q = count_q.filter(flight::model_id.eq_any(matched_ids));
+    }
+    let total: i64 = count_q.count().get_result::<i64>(conn)?;
+    let total_pages = if total == 0 {
+        0
+    } else {
+        (total + limit - 1) / limit
+    };
+    let page = if total_pages == 0 {
+        1
+    } else {
+        requested_page.min(total_pages)
+    };
+    let offset = (page - 1) * limit;
+
+    let mut list_q = flight::table
+        .inner_join(model::table.on(flight::model_id.eq(model::id)))
+        .into_boxed();
+    if let Some(model_id) = query.model_id {
+        list_q = list_q.filter(flight::model_id.eq(model_id));
+    }
+    if let Some(ref matched_ids) = search_model_ids {
+        list_q = list_q.filter(flight::model_id.eq_any(matched_ids));
+    }
+    list_q = match (query.sort_by, query.sort_order) {
+        (FlightSortColumn::Date, FlightSortOrder::Desc) => {
+            list_q.order_by((flight::date.desc(), flight::id.desc()))
+        }
+        (FlightSortColumn::Date, FlightSortOrder::Asc) => {
+            list_q.order_by((flight::date.asc(), flight::id.asc()))
+        }
+        (FlightSortColumn::Duration, FlightSortOrder::Desc) => {
+            list_q.order_by((flight::duration.desc(), flight::date.desc(), flight::id.desc()))
+        }
+        (FlightSortColumn::Duration, FlightSortOrder::Asc) => {
+            list_q.order_by((flight::duration.asc(), flight::date.desc(), flight::id.desc()))
+        }
+    };
+
+    let rows = list_q
+        .limit(limit)
+        .offset(offset)
+        .select((
+            flight::id,
+            flight::date,
+            flight::duration,
+            flight::max_power,
+            flight::max_rpm,
+            flight::charge_used,
+            model::id,
+            model::name,
+        ))
+        .load::<FlightRowTuple>(conn)?;
+
+    Ok(FlightPage {
+        flights: rows.into_iter().map(map_flight_row).collect(),
+        total,
+        page,
+        limit,
+        total_pages,
+    })
 }
 
 /// All telemetry points for `flight_id`, ordered chronologically (`timestamp ASC`).
@@ -660,5 +864,81 @@ mod tests {
         assert_eq!(merged.max_power, Some(2700.0));
         assert_eq!(merged.charge_used, Some(1800.0));
         assert_eq!(merged.max_rpm, None); // stayed null since neither parent had it
+    }
+
+    #[test]
+    fn find_page_filters_sorts_and_paginates_and_find_by_model_scopes() {
+        let db = TempDb::new("flights-page");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Logo 700");
+        insert_model(conn, 2, "Oxy 3");
+
+        insert_flight(conn, 1, 10, day(1), 180, None, None);
+        insert_flight(conn, 2, 11, day(2), 300, None, None);
+        insert_flight(conn, 1, 12, day(3), 120, None, None);
+        insert_flight(conn, 1, 13, day(4), 240, None, None);
+        insert_flight(conn, 2, 14, day(5), 90, None, None);
+
+        // Default page: date DESC, page size 2 -> ids [14, 13] on page 1, total 5, 3 pages.
+        let p1 = find_page(
+            conn,
+            &FlightListQuery { limit: 2, page: 1, ..Default::default() },
+        )
+        .expect("page 1");
+        assert_eq!(p1.total, 5);
+        assert_eq!(p1.total_pages, 3);
+        assert_eq!(p1.page, 1);
+        assert_eq!(p1.flights.iter().map(|f| f.id).collect::<Vec<_>>(), vec![14, 13]);
+
+        // Out-of-range page clamps to last page.
+        let p_last = find_page(
+            conn,
+            &FlightListQuery { limit: 2, page: 99, ..Default::default() },
+        )
+        .expect("clamped page");
+        assert_eq!(p_last.page, 3);
+        assert_eq!(p_last.flights.iter().map(|f| f.id).collect::<Vec<_>>(), vec![10]);
+
+        // Sort by duration ASC -> 90 (14), 120 (12), 180 (10), 240 (13), 300 (11).
+        let by_dur = find_page(
+            conn,
+            &FlightListQuery {
+                sort_by: FlightSortColumn::Duration,
+                sort_order: FlightSortOrder::Asc,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .expect("sort duration");
+        assert_eq!(
+            by_dur.flights.iter().map(|f| f.id).collect::<Vec<_>>(),
+            vec![14, 12, 10, 13, 11]
+        );
+
+        // Search matches normalized name ("logo700" -> "Logo 700") and case-insensitive substring.
+        let searched = find_page(
+            conn,
+            &FlightListQuery { search: "logo700".into(), ..Default::default() },
+        )
+        .expect("search normalized");
+        assert_eq!(searched.total, 3);
+        assert_eq!(searched.flights.iter().map(|f| f.id).collect::<Vec<_>>(), vec![13, 12, 10]);
+
+        // Model filter + non-matching search yields empty page cleanly.
+        let none = find_page(
+            conn,
+            &FlightListQuery {
+                search: "logo".into(),
+                model_id: Some(2),
+                ..Default::default()
+            },
+        )
+        .expect("filter mismatch");
+        assert_eq!(none.total, 0);
+        assert!(none.flights.is_empty());
+
+        // `find_by_model` returns only that model's flights, newest first.
+        let oxy_flights = find_by_model(conn, 2).expect("oxy flights");
+        assert_eq!(oxy_flights.iter().map(|f| f.id).collect::<Vec<_>>(), vec![14, 11]);
     }
 }

@@ -21,7 +21,9 @@ pub fn top_nav(p: &Palette) -> El {
                 .font(LOGO)
                 .color(p.neon)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut crate::state::State| s.route = Route::Dashboard),
+                .on_press(move |s: &mut crate::state::State| {
+                    s.navigate_top_level(Route::Dashboard)
+                }),
         )
         .child(
             row()
@@ -38,5 +40,5 @@ fn nav_link(p: &Palette, target: Route) -> El {
         .font(BODY_MEDIUM)
         .color(p.muted_foreground)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut crate::state::State| s.route = target)
+        .on_press(move |s: &mut crate::state::State| s.navigate_top_level(target))
 }

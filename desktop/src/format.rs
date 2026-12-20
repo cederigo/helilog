@@ -38,6 +38,19 @@ pub fn timestamp(value: NaiveDateTime) -> String {
         .to_string()
 }
 
+/// Stored UTC naive timestamps → local `"DD.MM.YYYY"` (matching JS `toLocaleDateString`).
+pub fn date(value: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&value)
+        .format("%d.%m.%Y")
+        .to_string()
+}
+
+/// Optional maintenance interval in hours: `"20 h"`, `"12.5 h"`, or `"—"`.
+pub fn maintenance_interval(value: Option<f64>) -> String {
+    value.map(|v| format!("{v} h")).unwrap_or_else(em_dash)
+}
+
 /// Stored UTC naive timestamps → local `"HH:MM:SS"` for telemetry chart axes and tooltips.
 pub fn time_hms(value: NaiveDateTime) -> String {
     Local

@@ -21,7 +21,7 @@ fn main() {
     match db::open(&config.db_path) {
         Ok(mut conn) => {
             // Any import still `running` belonged to a process that is now gone —
-            // mark it stopped (not failed) so the user can hit **Start again**
+            // mark it stopped (not failed) so the user can hit **Resume**
             // on it.
             if let Err(err) = db::imports::mark_stale_running_stopped(&mut conn) {
                 eprintln!("HeliLog: cannot sweep stale imports: {err}");
@@ -37,6 +37,9 @@ fn main() {
     // pipelines' progress sink, `poll` drains finished answers each frame.
     spec.setup = Some(|s: &mut State, waker| {
         s.dashboard_latest.set_waker(waker.clone());
+        s.flights_list_latest.set_waker(waker.clone());
+        s.model_detail_latest.set_waker(waker.clone());
+        s.model_rename_latest.set_waker(waker.clone());
         s.flight_detail_latest.set_waker(waker.clone());
         s.flight_merge_latest.set_waker(waker.clone());
         s.import_action.set_waker(waker.clone());

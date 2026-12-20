@@ -415,7 +415,7 @@ pub fn delete(conn: &mut SqliteConnection, id: i64) -> Result<(), DbError> {
 }
 
 /// Any import still `running` at startup belonged to a process that is now gone — mark
-/// it `stopped` so the user can hit **Start again** on it. An interrupted run isn't a
+/// it `stopped` so the user can hit **Resume** on it. An interrupted run isn't a
 /// failure, so it gets no "Error" badge and no error message. The progress fields keep
 /// their last values, so the row shows where the run stopped. Returns how many rows
 /// were swept.
