@@ -80,12 +80,15 @@ pub fn connect(path: &Path) -> Result<SqliteConnection, DbError> {
         .to_str()
         .ok_or_else(|| DbError(format!("database path is not valid UTF-8: {}", path.display())))?;
     let mut conn = SqliteConnection::establish(path)?;
-    // WAL: dashboard reads never block a concurrent writer. Foreign keys on so
+    // busy_timeout first: it must also apply to the other pragmas — a
+    // `journal_mode` switch that races another connection's lock would
+    // otherwise fail immediately under the default 0 ms timeout. WAL:
+    // dashboard reads never block a concurrent writer. Foreign keys on so
     // future writes enforce them.
     conn.batch_execute(
-        "PRAGMA journal_mode = WAL; \
-         PRAGMA foreign_keys = ON; \
-         PRAGMA busy_timeout = 5000;",
+        "PRAGMA busy_timeout = 5000; \
+         PRAGMA journal_mode = WAL; \
+         PRAGMA foreign_keys = ON;",
     )?;
     Ok(conn)
 }

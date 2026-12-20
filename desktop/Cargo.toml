@@ -12,6 +12,9 @@ hot = ["rune/hot"]
 # without it every dialog request fails immediately (XDG portal FileChooser on Linux).
 rune = { git = "https://github.com/anomalyco/rune", rev = "17be09df2af486676d14bf7e121fe639dd05652b", features = ["native-file-dialog"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "multipart"] }
+# VBar Cloud import: the vstabi.info pages are server-rendered HTML (no JSON API).
+scraper = "0.29"
+regex = "1"
 # Local-time rendering of backend ISO timestamps; `clock` gives `Local` without OpenSSL/time 0.3.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }

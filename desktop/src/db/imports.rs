@@ -1,5 +1,6 @@
-//! Import domain — the `import` table: row lifecycle (create → progress → finish/fail),
-//! history list with per-import entity counts, and the startup stale-running sweep.
+//! Import domain — the `import` table: row lifecycle (create → progress →
+//! finish/fail, or `cancel` when the user stops a run), the history list with
+//! per-import entity counts, and the startup stale-running sweep.
 //!
 //! Port of the `Import` model handling in `apps/backend/src/import/import.service.ts`.
 //! The parse→persist pipeline itself lives in [`crate::import`]; this module is the
@@ -21,12 +22,17 @@ use super::DbError;
 /// Lifecycle state of an import, mirroring the backend's `ImportStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportStatus {
-    /// Pipeline still running; the UI polls the row.
+    /// Pipeline still running; the row streams its progress via pushed events.
     Running,
     /// Parse + persist finished; counts are final.
     Complete,
     /// The pipeline failed; [`ImportRecord::error_message`] explains.
     Error,
+    /// A clean, restartable stop — written by [`cancel`] when the user presses Stop,
+    /// and by [`mark_stale_running_stopped`] for rows orphaned by a process exit (an
+    /// interrupted run isn't a failure, so it shouldn't wear an "Error" badge). The
+    /// pipeline unwinds at its next checkpoint. Desktop-only (the web has no stop).
+    Stopped,
 }
 
 impl ImportStatus {
@@ -35,6 +41,7 @@ impl ImportStatus {
             Self::Running => "running",
             Self::Complete => "complete",
             Self::Error => "error",
+            Self::Stopped => "stopped",
         }
     }
 
@@ -43,6 +50,7 @@ impl ImportStatus {
             "running" => Ok(Self::Running),
             "complete" => Ok(Self::Complete),
             "error" => Ok(Self::Error),
+            "stopped" => Ok(Self::Stopped),
             other => Err(DbError(format!("unknown import status: {other}"))),
         }
     }
@@ -72,7 +80,10 @@ pub struct ImportRecord {
     #[allow(dead_code)]
     pub updated_at: NaiveDateTime,
     pub status: ImportStatus,
-    /// Coarse pipeline phase (`"parse"`, `"persist"`), `None` when idle/finished.
+    /// Coarse pipeline phase (`"parse"`, `"persist"`, `"login"`, …), `None` when
+    /// idle/finished. Kept for parity with the backend's row; the desktop table
+    /// renders the human-readable `message` instead.
+    #[allow(dead_code)]
     pub phase: Option<String>,
     /// Human-readable progress line (`"Reading <file>"`, `"Saving flight 3 of 12…"`).
     pub message: Option<String>,
@@ -234,36 +245,63 @@ pub fn update_progress(
 }
 
 /// Mark a finished import: `status = 'complete'`, progress fields cleared, `finished_at` set.
+/// Only applies while the row is `running`: the first terminal write wins, so a
+/// concurrent user stop ([`cancel`]) can never be overwritten by a late finish.
 pub fn finish(conn: &mut SqliteConnection, id: i64) -> Result<(), DbError> {
     let now = Utc::now().naive_utc();
-    diesel::update(import::table.filter(import::id.eq(id)))
-        .set((
-            import::status.eq(ImportStatus::Complete.as_str()),
-            import::phase.eq(None::<&str>),
-            import::message.eq(None::<&str>),
-            import::processed.eq(None::<i64>),
-            import::total.eq(None::<i64>),
-            import::finished_at.eq(now),
-            import::updated_at.eq(now),
-        ))
-        .execute(conn)?;
+    diesel::update(
+        import::table.filter(import::id.eq(id).and(import::status.eq(ImportStatus::Running.as_str()))),
+    )
+    .set((
+        import::status.eq(ImportStatus::Complete.as_str()),
+        import::phase.eq(None::<&str>),
+        import::message.eq(None::<&str>),
+        import::processed.eq(None::<i64>),
+        import::total.eq(None::<i64>),
+        import::finished_at.eq(now),
+        import::updated_at.eq(now),
+    ))
+    .execute(conn)?;
     Ok(())
 }
 
 /// Mark a failed import: `status = 'error'` + `error_message`, `phase` cleared and
 /// `finished_at` set. `message`/`processed`/`total` keep their last values, matching the
 /// backend's failure update (the UI shows the error text, not the stale progress).
+/// Only applies while the row is `running` (see [`finish`]).
 pub fn fail(conn: &mut SqliteConnection, id: i64, error_message: &str) -> Result<(), DbError> {
     let now = Utc::now().naive_utc();
-    diesel::update(import::table.filter(import::id.eq(id)))
-        .set((
-            import::status.eq(ImportStatus::Error.as_str()),
-            import::phase.eq(None::<&str>),
-            import::error_message.eq(error_message),
-            import::finished_at.eq(now),
-            import::updated_at.eq(now),
-        ))
-        .execute(conn)?;
+    diesel::update(
+        import::table.filter(import::id.eq(id).and(import::status.eq(ImportStatus::Running.as_str()))),
+    )
+    .set((
+        import::status.eq(ImportStatus::Error.as_str()),
+        import::phase.eq(None::<&str>),
+        import::error_message.eq(error_message),
+        import::finished_at.eq(now),
+        import::updated_at.eq(now),
+    ))
+    .execute(conn)?;
+    Ok(())
+}
+
+/// Mark a stopped import (the user pressed Stop): `status = 'stopped'`, `phase`
+/// cleared and `finished_at` stamped, like [`fail`]. Only applies while the row
+/// is `running` — if the pipeline's own `finish`/`fail` already landed, the stop
+/// is a no-op and that terminal state stands. Progress fields keep their last
+/// values, so the row shows where the run stopped.
+pub fn cancel(conn: &mut SqliteConnection, id: i64) -> Result<(), DbError> {
+    let now = Utc::now().naive_utc();
+    diesel::update(
+        import::table.filter(import::id.eq(id).and(import::status.eq(ImportStatus::Running.as_str()))),
+    )
+    .set((
+        import::status.eq(ImportStatus::Stopped.as_str()),
+        import::phase.eq(None::<&str>),
+        import::finished_at.eq(now),
+        import::updated_at.eq(now),
+    ))
+    .execute(conn)?;
     Ok(())
 }
 
@@ -298,15 +336,17 @@ pub fn delete(conn: &mut SqliteConnection, id: i64) -> Result<(), DbError> {
 }
 
 /// Any import still `running` at startup belonged to a process that is now gone — mark
-/// it failed so the UI stops polling it forever (mirrors `markStaleImportsFailed`).
-/// Returns how many rows were swept.
-pub fn mark_stale_running_failed(conn: &mut SqliteConnection) -> Result<usize, DbError> {
+/// it `stopped` so the user can hit **Start again** on it. An interrupted run isn't a
+/// failure, so it gets no "Error" badge and no error message. The progress fields keep
+/// their last values, so the row shows where the run stopped. Returns how many rows
+/// were swept.
+pub fn mark_stale_running_stopped(conn: &mut SqliteConnection) -> Result<usize, DbError> {
     let now = Utc::now().naive_utc();
     let swept = diesel::update(import::table.filter(import::status.eq(ImportStatus::Running.as_str())))
         .set((
-            import::status.eq(ImportStatus::Error.as_str()),
+            import::status.eq(ImportStatus::Stopped.as_str()),
             import::phase.eq(None::<&str>),
-            import::error_message.eq("Interrupted by a server restart"),
+            import::error_message.eq(None::<&str>),
             import::finished_at.eq(now),
             import::updated_at.eq(now),
         ))
@@ -380,6 +420,44 @@ mod tests {
         assert!(record.phase.is_none());
         assert_eq!(record.message.as_deref(), Some("Saving flight 1 of 3…"));
         assert!(record.finished_at.is_some());
+    }
+
+    /// `cancel` stamps a stopped row and keeps its last progress values, like `fail`.
+    #[test]
+    fn cancel_stops_row_keeping_progress() {
+        let db = TempDb::new("imports-cancel");
+        let conn = &mut db.connect();
+        let id = create(conn, "edgetx", None).expect("create");
+        update_progress(conn, id, Some("persist"), Some("Saving flight 2 of 5…"), Some(2), Some(5), None)
+            .expect("progress");
+
+        cancel(conn, id).expect("cancel");
+        let record = find(conn, id).expect("find").expect("row exists");
+        assert_eq!(record.status, ImportStatus::Stopped);
+        assert!(record.phase.is_none());
+        assert_eq!(record.message.as_deref(), Some("Saving flight 2 of 5…"));
+        assert_eq!(record.processed, Some(2));
+        assert_eq!(record.total, Some(5));
+        assert!(record.finished_at.is_some());
+    }
+
+    /// The first terminal write wins: a late `finish` after a `cancel` is a no-op,
+    /// and so is a `cancel` after the pipeline already finished.
+    #[test]
+    fn first_terminal_write_wins() {
+        let db = TempDb::new("imports-terminal");
+        let conn = &mut db.connect();
+        let stopped = create(conn, "edgetx", None).expect("stopped row");
+        cancel(conn, stopped).expect("cancel");
+        finish(conn, stopped).expect("late finish must not error");
+        let record = find(conn, stopped).expect("find").expect("row exists");
+        assert_eq!(record.status, ImportStatus::Stopped);
+
+        let finished = create(conn, "edgetx", None).expect("finished row");
+        finish(conn, finished).expect("finish");
+        cancel(conn, finished).expect("late cancel must not error");
+        let record = find(conn, finished).expect("find").expect("row exists");
+        assert_eq!(record.status, ImportStatus::Complete);
     }
 
     /// `list` returns newest-first with per-import entity counts.
@@ -457,7 +535,8 @@ mod tests {
         assert!(find(conn, id).expect("find").is_none());
     }
 
-    /// `mark_stale_running_failed` sweeps every running row and leaves others alone.
+    /// `mark_stale_running_stopped` sweeps every running row to `stopped` (restartable,
+    /// no error message) and leaves others alone.
     #[test]
     fn mark_stale_sweeps_running_rows() {
         let db = TempDb::new("imports-stale");
@@ -466,15 +545,12 @@ mod tests {
         let done = create(conn, "edgetx", None).expect("second row");
         finish(conn, done).expect("finish");
 
-        let swept = mark_stale_running_failed(conn).expect("sweep");
+        let swept = mark_stale_running_stopped(conn).expect("sweep");
         assert_eq!(swept, 1);
         let record = find(conn, stale).expect("find").expect("row exists");
-        assert_eq!(record.status, ImportStatus::Error);
-        assert_eq!(
-            record.error_message.as_deref(),
-            Some("Interrupted by a server restart")
-        );
+        assert_eq!(record.status, ImportStatus::Stopped);
+        assert_eq!(record.error_message.as_deref(), None);
         // Sweeping again finds nothing left running.
-        assert_eq!(mark_stale_running_failed(conn).expect("sweep again"), 0);
+        assert_eq!(mark_stale_running_stopped(conn).expect("sweep again"), 0);
     }
 }

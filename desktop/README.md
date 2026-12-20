@@ -45,6 +45,32 @@ to the file are acted on and the loop republishes — `{"id":1,"tap":"log-flight
 `{"id":2,"scroll":[800,400,100]}`, `{"id":3,"pause":true}`, `{"id":4,"step":0.05}`,
 `{"id":5,"quit":true}`.
 
+### Snapshots are command-driven, not change-driven
+
+The headless loop publishes a PNG + JSON tree only on: the first frame, a
+processed `--hot-control` request, or an applied hot patch. Ordinary state or
+animation changes — a progress event landing, a background fetch landing, a
+history row flipping — publish nothing, so the files on disk go stale while the
+app keeps working: **a stale snapshot is not a frozen app.** The app's own chain
+(waker → `poll` → render) keeps running; only the camera is stopped. Never
+diagnose a working event-driven UI as broken just because nothing republishes.
+
+To sample live state, force a republish by writing a control request with a
+fresh `id` — `step` is the cheapest:
+
+```json
+{"id":7,"step":0.2}
+```
+
+- A repeated `id` is ignored, so bump `id` on every request.
+- `step:<seconds>` advances the animation clock and republishes the current
+  frame: use it to sample a running import (every ~1–2 s while a pipeline
+  runs), to settle a screen transition before screenshotting, and to read
+  state that landed while the loop sat idle.
+- To check whether the app is really progressing (rather than the camera),
+  read the app's stderr in the loop log or query the database directly —
+  never the PNG.
+
 For a one-off capture outside the loop, the raw tooling flags work without any script:
 `./target/debug/helilog-desktop --snap out.png --realtime --at 2.5` (plus `--size`,
 `--scale`, `--theme`, `--tree`, ... as needed; `--realtime --at N` gives background

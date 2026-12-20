@@ -118,6 +118,11 @@ rune dev --no-interactive -- --snap-on-patch /tmp/opencode/helilog/desktop.png -
   line on stdout); structural edits auto rebuild+relaunch and republish.
 - Add `--hot-control <json>` to drive the app headlessly (tap/scroll/pause/step);
   outside the loop, a raw `helilog-desktop --snap out.png --realtime` one-shot works.
+- **Snapshots are command-driven:** the loop republishes only on the first frame, a
+  processed `--hot-control` request, or a hot patch — never on a plain state change.
+  A stale PNG during background work is expected, not a frozen app; force republishes
+  with `{"id":N,"step":0.2}` (bump `id` each time, e.g. every 1–2 s while sampling an
+  import) and judge liveness from the app's stderr/db, not the snapshot.
 - Falls back to watch-and-restart when dx 0.7.10 is missing.
 - **Web UI for comparison:** `pnpm dev` in `apps/frontend`, screenshot via the in-app
   browser.

@@ -4,8 +4,8 @@
 //! [`crate::db::imports`]).
 //!
 //! Everything here is a blocking call meant to run on the background worker pool
-//! (the UI polls the `import` row for progress while it runs). The row lifecycle
-//! mirrors the backend exactly:
+//! (the UI shows progress live: the pipeline pushes progress events as it runs).
+//! The row lifecycle mirrors the backend exactly:
 //!
 //! - **create**: insert a `running` row → save the raw files under
 //!   `<config dir>/imports/<id>_<format>/` → record the directory → run
@@ -23,6 +23,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
@@ -30,7 +32,7 @@ use diesel::sqlite::SqliteConnection;
 
 use super::edgetx::parse_edgetx_dir;
 use super::persist::{self, persist_parsed_import};
-use super::progress::ProgressReporter;
+use super::progress::{ProgressReporter, ProgressSink};
 use super::types::{local_naive_to_utc, ParsedImport};
 use super::vbar;
 use super::ImportError;
@@ -40,7 +42,7 @@ use crate::db::{self, schema::{battery, flight, flight_telemetry_point, model}, 
 /// The parser key for EdgeTX imports (the backend's `parsers` map key).
 pub const FORMAT_EDGETX: &str = "edgetx";
 
-/// The parser key for VBar Cloud imports — stubbed, see [`super::vbar`].
+/// The parser key for VBar Cloud imports (the backend's `parsers` map key).
 pub const FORMAT_VBAR: &str = "vbar_v2";
 
 /// `<config dir>/imports/<id>_<format>/` — where an import's raw files live
@@ -81,10 +83,16 @@ fn parse_and_persist(
     reporter: &mut ProgressReporter,
     format: &str,
     dir: &Path,
+    creds: Option<&vbar::VbarCredentials>,
 ) -> Result<(), ImportError> {
     let parsed: ParsedImport = match format {
         FORMAT_EDGETX => parse_edgetx_dir(dir, Some(reporter))?,
-        FORMAT_VBAR => return Err(vbar::not_implemented()),
+        FORMAT_VBAR => {
+            let creds = creds.ok_or_else(|| {
+                ImportError::Pipeline("VBar Cloud import requires credentials".to_owned())
+            })?;
+            vbar::parse_vbar_dir(dir, creds, Some(reporter))?
+        }
         other => {
             return Err(ImportError::Pipeline(format!(
                 "Unknown import format: {other}. Available: {FORMAT_EDGETX}, {FORMAT_VBAR}"
@@ -96,12 +104,35 @@ fn parse_and_persist(
 }
 
 /// Run parse → persist on a fresh connection (owned by the reporter for the whole
-/// run) and finish or fail the row. Shared by create and reimport.
-fn run_pipeline(config: &Config, import_id: i64, format: &str, dir: &Path) -> Result<(), ImportError> {
+/// run) and finish or fail the row. Shared by create, reimport and the two start
+/// pipelines. `cancel` is the run's stop token: the reporter checks it at every
+/// checkpoint, and a stopped run unwinds with [`ImportError::Cancelled`] — the row
+/// is already `stopped` (written when Stop was pressed), so the run just ends
+/// quietly instead of finishing or failing. `sink` is the live-progress push channel
+/// (see [`ProgressSink`](crate::import::progress::ProgressSink)); `None` runs
+/// silently, writing only the durable db copy.
+fn run_pipeline(
+    config: &Config,
+    import_id: i64,
+    format: &str,
+    dir: &Path,
+    creds: Option<&vbar::VbarCredentials>,
+    cancel: Arc<AtomicBool>,
+    sink: Option<ProgressSink>,
+) -> Result<(), ImportError> {
     let conn = db::connect(&config.db_path)?;
-    let mut reporter = ProgressReporter::new(conn, import_id);
-    match parse_and_persist(&mut reporter, format, dir) {
-        Ok(()) => reporter.finish().map_err(ImportError::Db),
+    let mut reporter = ProgressReporter::new(conn, import_id, cancel);
+    if let Some(sink) = sink {
+        reporter = reporter.with_sink(sink);
+    }
+    match parse_and_persist(&mut reporter, format, dir, creds) {
+        Ok(()) => reporter.finish(),
+        // The user pressed Stop: nothing to write (the Stop action already
+        // marked the row), just end the run without an error.
+        Err(ImportError::Cancelled) => {
+            eprintln!("HeliLog: import {import_id} stopped by the user");
+            Ok(())
+        }
         Err(err) => {
             eprintln!("HeliLog: import {import_id} failed: {err}");
             // Mark the row failed on the pipeline's connection; if that itself
@@ -116,8 +147,8 @@ fn run_pipeline(config: &Config, import_id: i64, format: &str, dir: &Path) -> Re
 
 /// Phase 1 of an EdgeTX import: create the `running` row, copy the dropped files
 /// into `<config dir>/imports/<id>_edgetx/` and record the directory. Returns the
-/// new import id — the UI tracks it (and polls the row) from here on, while
-/// [`run_edge_tx_pipeline`] runs the slow part in the background.
+/// new import id — the UI tracks it (and shows its pushed progress) from here on,
+/// while [`run_edge_tx_pipeline`] runs the slow part in the background.
 pub fn start_edge_tx_import(config: &Config, files: &[PathBuf]) -> Result<i64, ImportError> {
     if files.is_empty() {
         return Err(ImportError::Pipeline("No files to import".to_owned()));
@@ -145,33 +176,125 @@ pub fn start_edge_tx_import(config: &Config, files: &[PathBuf]) -> Result<i64, I
 }
 
 /// Phase 2 of an EdgeTX import: parse → persist the files [`start_edge_tx_import`]
-/// saved, finishing or failing the row (the UI polls it for progress). Opens its
+/// saved, finishing or failing the row (the history table shows it live). Opens its
 /// own connection and hands it to the reporter, so parse and persist share one
 /// writer for the whole run and progress writes never fight over the write lock.
-pub fn run_edge_tx_pipeline(config: &Config, import_id: i64) -> Result<(), ImportError> {
+/// `cancel` is the run's stop token and `sink` the live-progress channel (see
+/// [`run_pipeline`]).
+pub fn run_edge_tx_pipeline(
+    config: &Config,
+    import_id: i64,
+    cancel: Arc<AtomicBool>,
+    sink: Option<ProgressSink>,
+) -> Result<(), ImportError> {
     let mut conn = db::connect(&config.db_path)?;
     let record = db::imports::find(&mut conn, import_id)?
         .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
     let format = record.format.clone();
     let dir = PathBuf::from(&record.raw_data_path);
     drop(conn);
-    run_pipeline(config, import_id, &format, &dir)
+    run_pipeline(config, import_id, &format, &dir, None, cancel, sink)
 }
 
-/// Re-run a previous import: delete its linked entities, reset the row, and run
-/// the pipeline again on the saved raw files (the row keeps its `raw_data_path`).
-pub fn reimport(config: &Config, import_id: i64) -> Result<(), ImportError> {
+/// Phase 1 of a VBar Cloud import: create the `running` row (with the optional
+/// description) and record its (initially empty) raw-files directory. The flights
+/// are downloaded into it by [`run_vbar_pipeline`] — credentials live in memory
+/// only, so they are *not* stored with the row. Returns the new import id; the UI
+/// tracks it (and shows its pushed progress) from here on.
+pub fn start_vbar_import(
+    config: &Config,
+    creds: &vbar::VbarCredentials,
+    description: Option<&str>,
+) -> Result<i64, ImportError> {
+    if creds.username.trim().is_empty() || creds.password.is_empty() {
+        return Err(ImportError::Pipeline(
+            "vbar_v2 requires options.username and options.password".to_owned(),
+        ));
+    }
+    let mut conn = db::connect(&config.db_path)?;
+    let import_id = db::imports::create(&mut conn, FORMAT_VBAR, description)?;
+
+    let dir = import_dir(import_id, FORMAT_VBAR);
+    let setup: Result<(), ImportError> = (|| {
+        fs::create_dir_all(&dir)?;
+        let dir_str = dir.to_str().ok_or_else(|| {
+            ImportError::Pipeline(format!(
+                "import directory is not valid UTF-8: {}",
+                dir.display()
+            ))
+        })?;
+        db::imports::set_raw_data_path(&mut conn, import_id, dir_str).map_err(ImportError::Db)
+    })();
+    if let Err(err) = setup {
+        eprintln!("HeliLog: import {import_id} failed: {err}");
+        fail_row(&config.db_path, import_id, &err);
+        return Err(err);
+    }
+    Ok(import_id)
+}
+
+/// Phase 2 of a VBar Cloud import: log in → download the cloud's flights and
+/// battery logs → parse → persist, finishing or failing the row (the history table
+/// shows it live). Credentials are held in memory for this call only. `cancel` is
+/// the run's stop token and `sink` the live-progress channel (see [`run_pipeline`]).
+pub fn run_vbar_pipeline(
+    config: &Config,
+    import_id: i64,
+    creds: &vbar::VbarCredentials,
+    cancel: Arc<AtomicBool>,
+    sink: Option<ProgressSink>,
+) -> Result<(), ImportError> {
+    let mut conn = db::connect(&config.db_path)?;
+    let record = db::imports::find(&mut conn, import_id)?
+        .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
+    let format = record.format.clone();
+    let dir = PathBuf::from(&record.raw_data_path);
+    drop(conn);
+    run_pipeline(config, import_id, &format, &dir, Some(creds), cancel, sink)
+}
+
+/// Re-run a previous import: reset the row to `running`, delete its linked
+/// entities, and run the pipeline again on the saved raw files (the row keeps
+/// its `raw_data_path`). VBar Cloud imports need their credentials again — they
+/// were never stored, so the UI re-prompts for them (the web's re-import flow
+/// does the same). `cancel` is the run's stop token and `sink` the live-progress
+/// channel (see [`run_pipeline`]).
+pub fn reimport(
+    config: &Config,
+    import_id: i64,
+    creds: Option<&vbar::VbarCredentials>,
+    cancel: Arc<AtomicBool>,
+    sink: Option<ProgressSink>,
+) -> Result<(), ImportError> {
     let mut conn = db::connect(&config.db_path)?;
     let record = db::imports::find(&mut conn, import_id)?
         .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
     let format = record.format.clone();
     let raw_data_path = PathBuf::from(&record.raw_data_path);
+    if format == FORMAT_VBAR && creds.is_none() {
+        return Err(ImportError::Pipeline(
+            "VBar Cloud import requires credentials".to_owned(),
+        ));
+    }
 
-    delete_linked_entities(&mut conn, import_id)?;
-    db::imports::reset_for_reimport(&mut conn, import_id)?;
+    // Reset first, before touching any entity: the row must be `running` for
+    // the whole re-run — the terminal writes (finish/fail) and the user's Stop
+    // (cancel) only apply to a running row, and a failure between here and the
+    // pipeline must be able to fail the row itself.
+    if let Err(err) = db::imports::reset_for_reimport(&mut conn, import_id) {
+        eprintln!("HeliLog: cannot reset import {import_id} for re-import: {err}");
+        return Err(ImportError::Db(err));
+    }
+    if let Err(err) = delete_linked_entities(&mut conn, import_id) {
+        // The row is `running`, so the failure write applies; surface it and
+        // stop before the pipeline.
+        eprintln!("HeliLog: re-import {import_id} failed while deleting linked entities: {err}");
+        let _ = db::imports::fail(&mut conn, import_id, &err.to_string());
+        return Err(err);
+    }
     drop(conn);
 
-    run_pipeline(config, import_id, &format, &raw_data_path)
+    run_pipeline(config, import_id, &format, &raw_data_path, creds, cancel, sink)
 }
 
 /// Delete an import: the row (cascading to its flights → telemetry, models and

@@ -31,6 +31,10 @@ pub enum ImportError {
     /// A pipeline-level problem with a clear message (unknown format, missing
     /// input, unimplemented source, …).
     Pipeline(String),
+    /// The user stopped the run. Not a failure: the row is already marked
+    /// `stopped` (written when the Stop was pressed), so the pipeline just
+    /// unwinds at its next checkpoint and [`service::run_pipeline`] swallows it.
+    Cancelled,
 }
 
 impl Display for ImportError {
@@ -39,6 +43,7 @@ impl Display for ImportError {
             Self::Db(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Pipeline(message) => f.write_str(message),
+            Self::Cancelled => f.write_str("Import stopped"),
         }
     }
 }

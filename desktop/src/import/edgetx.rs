@@ -197,6 +197,7 @@ pub fn parse_edgetx_file(filename: &str, content: &str) -> Option<ParsedFlight> 
         charge_used: None,
         telemetry: if esc_based { telemetry } else { Vec::new() },
         battery_name: None,
+        source_id: None,
     };
 
     if esc_based {
@@ -284,6 +285,7 @@ fn merge_two_flights(prev: &ParsedFlight, next: &ParsedFlight) -> ParsedFlight {
             .battery_name
             .clone()
             .or_else(|| next.battery_name.clone()),
+        source_id: prev.source_id.clone().or_else(|| next.source_id.clone()),
     };
     if (prev.min_voltage.is_some() || next.min_voltage.is_some()) && summary.min_voltage.is_some() {
         merged.min_voltage = summary.min_voltage;
@@ -708,6 +710,7 @@ mod tests {
                 charge_used: points[points.len() - 1].charge_used.into(),
                 telemetry: points,
                 battery_name: None,
+                source_id: None,
             }
         }
 

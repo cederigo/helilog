@@ -27,9 +27,9 @@ fn main() {
     match db::open(&config.db_path) {
         Ok(mut conn) => {
             // Any import still `running` belonged to a process that is now gone —
-            // mark it failed so the UI stops polling it forever (mirrors the
-            // backend's `markStaleImportsFailed`).
-            if let Err(err) = db::imports::mark_stale_running_failed(&mut conn) {
+            // mark it stopped (not failed) so the user can hit **Start again**
+            // on it.
+            if let Err(err) = db::imports::mark_stale_running_stopped(&mut conn) {
                 eprintln!("HeliLog: cannot sweep stale imports: {err}");
             }
         }
@@ -39,13 +39,17 @@ fn main() {
     let mut spec = AppSpec::new("HeliLog", (1180.0, 760.0), || unreachable!(), view::view);
     spec.min_size = Some((900.0, 600.0));
     // Wire the latest-wins background request slots: `setup` attaches the waker to
-    // every slot (each one needs its own), `poll` drains finished answers each frame.
+    // every slot (each one needs its own) and keeps a copy for the import
+    // pipelines' progress sink, `poll` drains finished answers each frame.
     spec.setup = Some(|s: &mut State, waker| {
         s.latest.set_waker(waker.clone());
         s.dashboard_latest.set_waker(waker.clone());
         s.import_action.set_waker(waker.clone());
-        s.import_poll.set_waker(waker.clone());
+        s.import_pipeline.set_waker(waker.clone());
+        s.import_stop.set_waker(waker.clone());
+        s.import_delete.set_waker(waker.clone());
         s.import_history_latest.set_waker(waker.clone());
+        s.set_waker(waker);
     });
     spec.poll = Some(|s: &mut State, _, tx: &mut Tx| state::poll(s, tx));
 

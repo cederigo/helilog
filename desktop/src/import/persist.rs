@@ -282,6 +282,8 @@ mod tests {
     use crate::db::testutil::{insert_battery, insert_flight, insert_model};
     use crate::import::types::{ParsedBattery, ParsedFlight, ParsedModel};
     use chrono::NaiveDate;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     fn ts(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(year, month, day)
@@ -302,6 +304,7 @@ mod tests {
             charge_used: Some(500.0),
             telemetry: Vec::new(),
             battery_name: None,
+            source_id: None,
         }
     }
 
@@ -356,7 +359,7 @@ mod tests {
         f.telemetry = vec![point(ts(2026, 8, 18, 11, 31)), point(ts(2026, 8, 18, 11, 32))];
         parsed.flights.push(f);
 
-        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id);
+        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id, Arc::new(AtomicBool::new(false)));
         let summary = persist_parsed_import(&mut reporter, fixture.import_id, &parsed)
             .expect("persist");
 
@@ -417,7 +420,7 @@ mod tests {
         parsed.models.push(ParsedModel { name: "Logo 700".to_owned() });
         parsed.flights.push(flight("Logo 700", ts(2026, 8, 18, 11, 31), 205));
 
-        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id);
+        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id, Arc::new(AtomicBool::new(false)));
         let first = persist_parsed_import(&mut reporter, fixture.import_id, &parsed).expect("first");
         assert_eq!((first.flights_created, first.flights_skipped), (1, 0));
 
@@ -450,7 +453,7 @@ mod tests {
         f.battery_name = Some("Pack A".to_owned());
         parsed.flights.push(f);
 
-        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id);
+        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id, Arc::new(AtomicBool::new(false)));
         let summary = persist_parsed_import(&mut reporter, fixture.import_id, &parsed).expect("persist");
         assert_eq!(summary.flights_created, 0);
         assert_eq!(summary.flights_skipped, 1);
@@ -478,7 +481,7 @@ mod tests {
             parsed.flights.push(flight("Logo 700", ts(2026, 8, 18, 11, 31 + i), 60));
         }
 
-        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id);
+        let mut reporter = ProgressReporter::new(fixture.db.connect(), fixture.import_id, Arc::new(AtomicBool::new(false)));
         persist_parsed_import(&mut reporter, fixture.import_id, &parsed).expect("persist");
         reporter.finish().expect("finish");
 

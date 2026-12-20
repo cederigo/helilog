@@ -1,6 +1,12 @@
 //! The import screens — a port of `apps/frontend/src/components/import/*`:
 //! the source picker + history (chooser), the manual entry form, the EdgeTX
-//! drop form, the progress screen and the result screen.
+//! drop form and the VBar Cloud credentials form.
+//!
+//! The web's progress and result screens have **no counterpart** here — the
+//! history table *is* the progress UI: a running row streams its message /
+//! processed / total through the pushed progress events until it flips to counts
+//! or an error, and every row carries its own actions (Stop / Start again /
+//! Re-import / Delete).
 //!
 //! The screens are pure views over [`crate::state::State`]; every mutation goes
 //! through a `State` method, and background work runs through the `Latest` slots
@@ -11,6 +17,7 @@ use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, el, row, te
 
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::format;
+use crate::import::service;
 use crate::import::types::parse_warnings;
 use crate::state::{ImportStep, State, is_edgetx_name};
 use crate::ui::button::{Variant, button, disabled_button};
@@ -41,8 +48,7 @@ pub fn import_screen(s: &State, p: &Palette) -> El {
         ImportStep::Chooser => chooser(s, p),
         ImportStep::Manual => manual_form(s, p),
         ImportStep::EdgeTx => edgetx_form(s, p),
-        ImportStep::Progress => progress_screen(s, p),
-        ImportStep::Result => result_screen(s, p),
+        ImportStep::Vbar => vbar_form(s, p),
     };
 
     col().w_full().child(header).child(body)
@@ -65,15 +71,12 @@ fn chooser(s: &State, p: &Palette) -> El {
             )
             .key("source-edgetx"),
         )
-        // TODO(vbar): the credentials screen lands with `crate::import::vbar`'s
-        // parser; until then the card is shown dimmed and inert (see the module
-        // docs for the missing dependencies).
         .child(
             source_card(
                 p,
                 "VBar Cloud",
                 "Pull your flights straight from vstabi.info with your account login.",
-                None,
+                Some(|s: &mut State| s.open_vbar()),
             )
             .key("source-vbar"),
         )
@@ -87,25 +90,29 @@ fn chooser(s: &State, p: &Palette) -> El {
             .key("source-manual"),
         );
 
-    let mut column = col().w_full().child(picker);
+    // Every child is keyed: the error banner and the history card come and go,
+    // and unkeyed siblings whose count changes reassign identity on reconcile.
+    let mut column = col().w_full().child(picker.key("picker"));
 
     // The web shows action errors (re-import/delete/history) inside the history
     // card; here the state carries one shared error, shown above the card.
     if let Some(err) = &s.import_error {
         column = column
-            .child(el().h(theme::GAP))
-            .child(alert(p, None, err, true));
+            .child(el().h(theme::GAP).key("error-gap"))
+            .child(alert(p, None, err, true).key("error-alert"));
     }
 
     if let Some(history) = history_card(s, p) {
-        column = column.child(el().h(theme::GAP)).child(history);
+        column = column
+            .child(el().h(theme::GAP).key("history-gap"))
+            .child(history.key("history-card"));
     }
 
     column
 }
 
 /// One source-picker card (`grid-cols-3` cells). `None` renders the card dimmed
-/// and inert — the web's VBar card is the desktop's "not implemented yet" stub.
+/// and inert (no source uses it today).
 fn source_card(p: &Palette, title: &str, description: &str, on_select: Option<fn(&mut State)>) -> El {
     // `min_w(0.0)` lifts the min-content floor so `grow` can hand every card an
     // equal share of the row (the web's `grid-cols-3`); without it the
@@ -175,9 +182,12 @@ fn history_table(s: &State, p: &Palette) -> El {
 
     for (i, record) in s.import_history.iter().enumerate() {
         if i > 0 {
-            table = table.child(el().w_full().h(1.0).fill(p.border));
+            // Keyed by the row below it: prepending an import shifts every
+            // separator down, and unkeyed siblings would reassign identity.
+            table = table
+                .child(el().w_full().h(1.0).fill(p.border).key(format!("sep-{}", record.id)));
         }
-        table = table.child(history_row(s, p, i, record));
+        table = table.child(history_row(s, p, record));
     }
     table
 }
@@ -195,9 +205,13 @@ fn head_cell(p: &Palette, label: &str, width: Option<f32>) -> El {
     cell
 }
 
-fn history_row(s: &State, p: &Palette, index: usize, record: &ImportRecord) -> El {
-    let cell = |width: Option<f32>, content: El| {
-        let mut c = row().px(16.0).py(16.0).center_y().child(content);
+fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
+    // Cells are keyed per slot: which cells a row carries depends on its
+    // status (live status vs. counts), and unkeyed siblings whose count
+    // changes reassign identity on reconcile — Rune flags those as an
+    // "unkeyed sibling shift" and reuses the wrong subtrees.
+    let cell = |key: &'static str, width: Option<f32>, content: El| {
+        let mut c = row().key(key).px(16.0).py(16.0).center_y().child(content);
         c = match width {
             Some(w) => c.w(w),
             None => c.grow(1.0),
@@ -209,74 +223,132 @@ fn history_row(s: &State, p: &Palette, index: usize, record: &ImportRecord) -> E
         .w_full()
         .fill(Color::TRANSPARENT)
         .hover_fill(p.row_hover)
-        .child(cell(Some(COL_SOURCE), badge(p, &record.format, BadgeTone::Outline)))
+        .child(cell("source", Some(COL_SOURCE), badge(p, &record.format, BadgeTone::Outline)))
         .child(cell(
+            "date",
             Some(COL_DATE),
             text(format::timestamp(record.created_at))
                 .font(NUMBER)
                 .color(p.foreground),
         ));
 
+    // The parser's non-fatal issues, as a compact badge (the web shows the full
+    // list on its progress/result screens; the table keeps the count visible).
+    let warning_count = parse_warnings(record.warnings.as_deref()).len();
+
     match record.status {
         ImportStatus::Running => {
-            let message = record.message.clone().unwrap_or_else(|| match record.total {
-                Some(total) => format!("{}/{}", record.processed.unwrap_or(0), total),
-                None => "Working…".to_owned(),
-            });
-            line = line.child(
-                cell(None, {
-                    let message = text(message).font(BODY).color(p.muted_foreground);
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(badge(p, "Running", BadgeTone::Running))
-                        .child(message)
-                }),
-            );
+            // The row *is* the progress UI: the message and processed/total
+            // stream in through the pushed progress events until the run flips
+            // to counts or an error.
+            let message = record.message.clone().unwrap_or_else(|| "Working…".to_owned());
+            let progress = match record.total {
+                Some(total) if total > 0 => Some(format!("{}/{}", record.processed.unwrap_or(0), total)),
+                _ => None,
+            };
+            let mut status = row()
+                .gap(8.0)
+                .center_y()
+                .child(badge(p, "Running", BadgeTone::Running).key("status-badge"))
+                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
+            if let Some(progress) = progress {
+                status = status
+                    .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
+            }
+            if warning_count > 0 {
+                status = status
+                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
+            }
+            line = line.child(cell("status", None, status));
         }
         ImportStatus::Error => {
             let message = record
                 .error_message
                 .clone()
                 .unwrap_or_else(|| "Something went wrong during import.".to_owned());
-            line = line.child(
-                cell(None, {
-                    let message = text(message).font(BODY).color(p.muted_foreground);
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(badge(p, "Error", BadgeTone::Error))
-                        .child(message)
-                }),
-            );
+            let mut status = row()
+                .gap(8.0)
+                .center_y()
+                .child(badge(p, "Error", BadgeTone::Error).key("status-badge"))
+                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
+            if warning_count > 0 {
+                status = status
+                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
+            }
+            line = line.child(cell("status", None, status));
+        }
+        ImportStatus::Stopped => {
+            // `cancel` keeps the last progress fields, so the row shows where
+            // the run stopped.
+            let message = record
+                .message
+                .clone()
+                .unwrap_or_else(|| "Import stopped.".to_owned());
+            let progress = match record.total {
+                Some(total) if total > 0 => Some(format!("{}/{}", record.processed.unwrap_or(0), total)),
+                _ => None,
+            };
+            let mut status = row()
+                .gap(8.0)
+                .center_y()
+                .child(badge(p, "Stopped", BadgeTone::Stopped).key("status-badge"))
+                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
+            if let Some(progress) = progress {
+                status = status
+                    .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
+            }
+            if warning_count > 0 {
+                status = status
+                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
+            }
+            line = line.child(cell("status", None, status));
         }
         ImportStatus::Complete => {
             line = line
-                .child(cell(Some(COL_COUNT), count_cell(p, record.counts.flights)))
-                .child(cell(Some(COL_COUNT), count_cell(p, record.counts.batteries)))
-                .child(cell(Some(COL_COUNT), count_cell(p, record.counts.models)));
+                .child(cell("flights", Some(COL_COUNT), count_cell(p, record.counts.flights)))
+                .child(cell("batteries", Some(COL_COUNT), count_cell(p, record.counts.batteries)))
+                .child(cell("models", Some(COL_COUNT), count_cell(p, record.counts.models)));
         }
     }
 
-    line = line.child(cell(None, history_actions(s, p, index, record)));
-    line
+    line = line.child(cell("actions", None, history_actions(s, p, record, warning_count)));
+    // Rows are siblings too: a new import prepends, so key them by id (the
+    // index would shift every other row's identity).
+    line.key(format!("history-row-{}", record.id))
 }
 
 fn count_cell(p: &Palette, count: i64) -> El {
     text(count.to_string()).font(NUMBER).color(p.foreground)
 }
 
-/// The row's action links: re-import + delete (two-step confirm), disabled
-/// while an action is in flight or the row is still running (the web's
-/// `isPending` / `status === 'running'` guards).
-fn history_actions(s: &State, p: &Palette, index: usize, record: &ImportRecord) -> El {
-    let armed = s.pending_delete == Some(record.id);
-    let enabled = !s.import_busy && record.status != ImportStatus::Running;
-    // Hoisted out of the closures: they must be `'static`, so they capture the
-    // id by value, not the `record` reference.
+/// The row's action links, per status (the table *is* the progress UI, so the
+/// actions live right on the row):
+///
+/// - **running** → **Stop** (cooperative cancellation; the row flips to
+///   `stopped` optimistically and the pipeline unwinds at its next checkpoint).
+/// - **stopped / error** → **Start again** (re-runs the pipeline; VBar rows
+///   re-prompt for credentials) + **Delete**.
+/// - **complete** → **Re-import** + **Delete**.
+///
+/// Delete is a two-step inline confirm (the web's `window.confirm` has no
+/// native counterpart). Actions are disabled while the work they trigger is in
+/// flight; a running row offers Stop only.
+fn history_actions(
+    s: &State,
+    p: &Palette,
+    record: &ImportRecord,
+    warning_count: usize,
+) -> El {
     let id = record.id;
+    let is_vbar = record.format == service::FORMAT_VBAR;
 
-    if armed {
+    // Re-running an import ("Start again" / "Re-import") occupies the work slot.
+    let can_restart = !s.pipeline_busy;
+    // Deleting occupies the delete slot (its own slot: a delete never
+    // supersedes other landings).
+    let can_delete = !s.delete_busy && record.status != ImportStatus::Running;
+
+    if s.pending_delete == Some(id) {
         // The web uses `window.confirm('Delete this import and all flights it
         // created?')`; the inline confirm replaces it.
         return row()
@@ -291,39 +363,87 @@ fn history_actions(s: &State, p: &Palette, index: usize, record: &ImportRecord) 
                     true,
                     move |s: &mut State| s.delete_import(id),
                 )
-                .key(format!("history-confirm-delete-{index}")),
+                .key(format!("history-confirm-delete-{id}")),
             )
             .child(
                 text_link("Cancel", p.muted_foreground, true, |s: &mut State| {
                     s.pending_delete = None;
                 })
-                .key(format!("history-cancel-delete-{index}")),
+                .key(format!("history-cancel-delete-{id}")),
             );
     }
 
-    row()
-        .w_full()
-        .justify_end()
-        .center_y()
-        .gap(12.0)
-        .child(
-            text_link(
-                "Re-import",
-                p.foreground,
-                enabled,
-                move |s: &mut State| s.reimport_import(id),
-            )
-            .key(format!("history-reimport-{index}")),
-        )
-        .child(
-            text_link(
-                "Delete",
-                p.punch,
-                enabled,
-                move |s: &mut State| s.toggle_delete_confirm(id),
-            )
-            .key(format!("history-delete-{index}")),
-        )
+    let mut actions = row().w_full().justify_end().center_y().gap(12.0);
+
+    match record.status {
+        ImportStatus::Running => {
+            actions = actions.child(
+                text_link("Stop", p.punch, true, move |s: &mut State| s.stop_import(id))
+                    .key(format!("history-stop-{id}")),
+            );
+        }
+        ImportStatus::Stopped | ImportStatus::Error => {
+            actions = actions.child(
+                text_link(
+                    "Start again",
+                    p.foreground,
+                    can_restart,
+                    move |s: &mut State| {
+                        // VBar rows re-prompt for credentials (they were never
+                        // stored); every other format re-runs from its saved files.
+                        if is_vbar {
+                            s.reimport_vbar(id);
+                        } else {
+                            s.reimport_import(id);
+                        }
+                    },
+                )
+                .key(format!("history-start-again-{id}")),
+            );
+            actions = actions.child(
+                text_link(
+                    "Delete",
+                    p.punch,
+                    can_delete,
+                    move |s: &mut State| s.toggle_delete_confirm(id),
+                )
+                .key(format!("history-delete-{id}")),
+            );
+        }
+        ImportStatus::Complete => {
+            // The counts fill their columns; the warnings badge rides along in
+            // the action cell (left of the links).
+            if warning_count > 0 {
+                actions = actions
+                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("actions-warnings"));
+            }
+            actions = actions.child(
+                text_link(
+                    "Re-import",
+                    p.foreground,
+                    can_restart,
+                    move |s: &mut State| {
+                        if is_vbar {
+                            s.reimport_vbar(id);
+                        } else {
+                            s.reimport_import(id);
+                        }
+                    },
+                )
+                .key(format!("history-reimport-{id}")),
+            );
+            actions = actions.child(
+                text_link(
+                    "Delete",
+                    p.punch,
+                    can_delete,
+                    move |s: &mut State| s.toggle_delete_confirm(id),
+                )
+                .key(format!("history-delete-{id}")),
+            );
+        }
+    }
+    actions
 }
 
 /// A small caption-sized pressable text link; disabled links dim and drop the
@@ -348,6 +468,11 @@ fn text_link(
 // Badges + alerts (the web's Badge / Alert primitives)
 // ---------------------------------------------------------------------------
 
+/// The warnings pill's label, singular for one.
+fn warnings_label(count: usize) -> String {
+    format!("{count} warning{}", if count == 1 { "" } else { "s" })
+}
+
 /// [`Badge`](apps/frontend/src/components/ui/badge.tsx) tones used by the history.
 enum BadgeTone {
     /// `variant="outline"` — the source cell.
@@ -356,6 +481,11 @@ enum BadgeTone {
     Running,
     /// `variant="destructive"` — the error pill.
     Error,
+    /// The stopped pill (a user stop, not a failure): muted like the table's
+    /// secondary text — desktop-only, the web backend has no stop.
+    Stopped,
+    /// The warnings count pill: the parser's non-fatal issues.
+    Warning,
 }
 
 fn badge(p: &Palette, label: &str, tone: BadgeTone) -> El {
@@ -363,6 +493,8 @@ fn badge(p: &Palette, label: &str, tone: BadgeTone) -> El {
         BadgeTone::Outline => (p.border, p.foreground),
         BadgeTone::Running => (p.sky, p.sky),
         BadgeTone::Error => (p.punch.alpha(0.5), p.punch),
+        BadgeTone::Stopped => (p.border, p.muted_foreground),
+        BadgeTone::Warning => (p.neon.alpha(0.5), p.neon),
     };
     row()
         .w_fit()
@@ -396,21 +528,6 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
             .color(if destructive { p.punch } else { p.muted_foreground }),
     );
     box_
-}
-
-/// The web's `WarningList`: an alert titled "N warnings" with one bullet per line.
-fn warning_alert(p: &Palette, warnings: &[String]) -> El {
-    let title = format!(
-        "{} warning{}",
-        warnings.len(),
-        if warnings.len() == 1 { "" } else { "s" }
-    );
-    let body = warnings
-        .iter()
-        .map(|w| format!("• {w}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    alert(p, Some(&title), &body, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -467,10 +584,16 @@ fn manual_form(s: &State, p: &Palette) -> El {
     let mut form = col()
         .w_full()
         .gap(theme::GAP)
-        .child(text("Log a flight manually").font(H2).color(p.foreground));
+        .child(
+            text("Log a flight manually")
+                .font(H2)
+                .color(p.foreground)
+                .key("form-title"),
+        );
 
+    // Keyed siblings: the error banner appears and disappears.
     if let Some(err) = &s.import_error {
-        form = form.child(alert(p, None, err, true));
+        form = form.child(alert(p, None, err, true).key("error-alert"));
     }
 
     form = form
@@ -491,9 +614,11 @@ fn manual_form(s: &State, p: &Palette) -> El {
                     .child(field(p, "Duration", duration, None)),
             ),
         )
+        .key("form-card")
         .child(
             row()
                 .gap(8.0)
+                .key("form-actions")
                 .child(if s.manual_saving {
                     disabled_button(p, "Saving…", Variant::Primary)
                 } else {
@@ -622,16 +747,23 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
     let mut form = col()
         .w_full()
         .gap(theme::GAP)
-        .child(text("Import EdgeTX logs").font(H2).color(p.foreground));
+        .child(
+            text("Import EdgeTX logs")
+                .font(H2)
+                .color(p.foreground)
+                .key("form-title"),
+        );
 
+    // Keyed siblings: the error banner, the file list and the name-pattern
+    // warning all appear and disappear.
     if let Some(err) = &s.import_error {
-        form = form.child(alert(p, None, err, true));
+        form = form.child(alert(p, None, err, true).key("error-alert"));
     }
 
-    form = form.child(drop_zone);
+    form = form.child(drop_zone.key("drop-zone"));
 
     if !s.edgetx_files.is_empty() {
-        form = form.child(edgetx_file_list(s, p));
+        form = form.child(edgetx_file_list(s, p).key("file-list"));
     }
 
     // Files that do not match `<model>-YYYY-MM-DD-HHMMSS.csv` are skipped by
@@ -649,16 +781,19 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         })
         .count();
     if skipped > 0 {
-        form = form.child(alert(
-            p,
-            None,
-            &format!(
-                "{} file{} don't match the EdgeTX name pattern <model>-YYYY-MM-DD-HHMMSS.csv and will be skipped by the parser.",
-                skipped,
-                if skipped == 1 { "" } else { "s" }
-            ),
-            false,
-        ));
+        form = form.child(
+            alert(
+                p,
+                None,
+                &format!(
+                    "{} file{} don't match the EdgeTX name pattern <model>-YYYY-MM-DD-HHMMSS.csv and will be skipped by the parser.",
+                    skipped,
+                    if skipped == 1 { "" } else { "s" }
+                ),
+                false,
+            )
+            .key("skip-warning"),
+        );
     }
 
     let count = s.edgetx_files.len();
@@ -666,8 +801,13 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         .child(
             row()
                 .gap(8.0)
+                .key("form-actions")
                 .child(if count == 0 {
                     disabled_button(p, "Import", Variant::Primary)
+                } else if s.edgetx_saving {
+                    // Phase 1 (row + raw files) is in flight; the button stays
+                    // put until its landing navigates back to the chooser.
+                    disabled_button(p, "Importing…", Variant::Primary)
                 } else {
                     button(
                         p,
@@ -729,8 +869,11 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let matches = is_edgetx_name(&name);
+        // Keyed by file name: dropping or removing a file shifts the rest of
+        // the list, and unkeyed siblings would reassign identity.
         list = list.child(
             row()
+                .key(name.clone())
                 .w_full()
                 .center_y()
                 .gap(8.0)
@@ -755,177 +898,121 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Progress (the web's `ImportProgress.tsx`)
+// VBar Cloud credentials (the web's `VbarCredentialsForm.tsx`)
 // ---------------------------------------------------------------------------
 
-fn progress_screen(s: &State, p: &Palette) -> El {
-    let Some(record) = &s.import_record else {
-        // The first poll has not landed yet — the web shows a spinner over
-        // "Finishing up…"; Rune has no spinner primitive, so the text stands alone.
-        return centered_note("Finishing up…", p.muted_foreground);
-    };
+/// The VBar credentials form, shared by fresh imports and VBar re-imports (the
+/// web renders the same component for both; re-import just hides the optional
+/// description). The credentials are held in memory for one request and never
+/// written anywhere — the caption states exactly that promise.
+fn vbar_form(s: &State, p: &Palette) -> El {
+    let reimport = s.vbar_reimport_id.is_some();
 
-    match record.status {
-        ImportStatus::Error => {
-            let message = record
-                .error_message
-                .clone()
-                .or_else(|| s.active_pipeline_err.clone())
-                .unwrap_or_else(|| "Something went wrong during import.".to_owned());
-            let mut column = col()
-                .w_full()
-                .gap(theme::GAP)
-                .child(alert(p, Some("Import failed"), &message, true));
-            let warnings = parse_warnings(record.warnings.as_deref());
-            if !warnings.is_empty() {
-                column = column.child(warning_alert(p, &warnings));
-            }
-            column = column
-                .child(
-                    button(p, "Try again", Variant::Primary)
-                        .on_press(|s: &mut State| s.retry_import()),
-                );
-            column
-        }
-        _ => {
-            // Running (and the transient Complete hand-off, which flips the step
-            // to Result on the next poll).
-            let phase = phase_label(record.phase.as_deref());
-            let message = record
-                .message
-                .clone()
-                .unwrap_or_else(|| "Please keep this page open…".to_owned());
+    let username = text_input(&s.vbar_username, theme::BODY.lh(18.0))
+        .key("vbar-username")
+        .single_line()
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .fill(p.background)
+        .border(1.0, p.border)
+        .radius(theme::RADIUS_CONTROL)
+        .color(p.foreground)
+        .on_edit(|s: &mut State| &mut s.vbar_username)
+        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
 
-            let mut column = col()
-                .w_full()
-                .py(32.0)
-                .gap(theme::GAP)
-                .child(
-                    row()
-                        .gap(12.0)
-                        .center_y()
-                        .child(
-                            text("●")
-                                .font(BODY)
-                                .color(p.sky),
-                        )
-                        .child(
-                            col()
-                                .gap(2.0)
-                                .child(text(phase).font(BODY_BOLD).color(p.foreground))
-                                .child(text(message).font(BODY).color(p.muted_foreground)),
-                        ),
-                );
+    // Secure input: masked, no copy/undo, redacted in the a11y tree.
+    let password = text_input(&s.vbar_password, theme::BODY.lh(18.0))
+        .key("vbar-password")
+        .secure()
+        .single_line()
+        .w_full()
+        .h(36.0)
+        .px(12.0)
+        .fill(p.background)
+        .border(1.0, p.border)
+        .radius(theme::RADIUS_CONTROL)
+        .color(p.foreground)
+        .on_edit(|s: &mut State| &mut s.vbar_password)
+        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
 
-            if let Some(total) = record.total.filter(|total| *total > 0) {
-                let processed = record.processed.unwrap_or(0);
-                let fraction = (processed as f32 / total as f32).clamp(0.0, 1.0);
-                // Rune has no progress primitive: a rounded track row whose sky
-                // fill takes `fraction` of the free width via weighted `grow()`.
-                column = column.child(
-                    col()
-                        .w_full()
-                        .gap(4.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .h(8.0)
-                                .radius(999.0)
-                                .fill(p.border)
-                                .child(el().grow(fraction).radius(999.0).fill(p.sky))
-                                .child(el().grow(1.0 - fraction)),
-                        )
-                        .child(
-                            text(format!("{processed} / {total}"))
-                                .font(NUMBER)
-                                .color(p.muted_foreground),
-                        ),
-                );
-            }
-
-            let warnings = parse_warnings(record.warnings.as_deref());
-            if !warnings.is_empty() {
-                column = column.child(warning_alert(p, &warnings));
-            }
-            column
-        }
+    let mut card_body = col()
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(theme::GAP)
+        .child(field(p, "vstabi.info username", username, None))
+        .child(field(p, "Password", password, None));
+    if !reimport {
+        let description = text_input(&s.vbar_description, theme::BODY.lh(18.0))
+            .key("vbar-description")
+            .single_line()
+            .w_full()
+            .h(36.0)
+            .px(12.0)
+            .fill(p.background)
+            .border(1.0, p.border)
+            .radius(theme::RADIUS_CONTROL)
+            .color(p.foreground)
+            .on_edit(|s: &mut State| &mut s.vbar_description)
+            .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+        card_body = card_body.child(field(p, "Description (optional)", description, None));
     }
-}
+    card_body = card_body.child(
+        text(
+            "Your credentials are sent once to vstabi.info to download your flights and are not stored."
+                .to_owned(),
+        )
+        .font(CAPTION)
+        .color(p.muted_foreground),
+    );
 
-/// The web's `PHASE_LABELS` map; unknown phases pass through, absent phase is
-/// "Working".
-fn phase_label(phase: Option<&str>) -> String {
-    match phase {
-        Some("login") => "Connecting".to_owned(),
-        Some("flights") => "Downloading flights".to_owned(),
-        Some("batteries") => "Downloading batteries".to_owned(),
-        Some("parse") => "Reading logs".to_owned(),
-        Some("persist") => "Saving".to_owned(),
-        Some(other) => other.to_owned(),
-        None => "Working".to_owned(),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Result (the web's `ImportResult.tsx`)
-// ---------------------------------------------------------------------------
-
-fn result_screen(s: &State, p: &Palette) -> El {
-    let Some(record) = &s.import_record else {
-        // Unreachable in practice: the step flips to Result only with a record.
-        return centered_note("Finishing up…", p.muted_foreground);
-    };
-    let counts = record.counts;
-
-    let mut column = col()
+    let mut form = col()
         .w_full()
         .gap(theme::GAP)
-        .child(text("Import complete").font(H2).color(p.foreground))
         .child(
-            row()
-                .w_full()
-                .gap(theme::GAP)
-                .child(card::stat_card(p, "Flights", &counts.flights.to_string()).grow(1.0))
-                .child(card::stat_card(p, "Models", &counts.models.to_string()).grow(1.0))
-                .child(card::stat_card(p, "Batteries", &counts.batteries.to_string()).grow(1.0)),
+            text(if reimport {
+                "Re-import from VBar Cloud"
+            } else {
+                "Import from VBar Cloud"
+            })
+            .font(H2)
+            .color(p.foreground)
+            .key("form-title"),
         );
 
-    if counts.flights == 0 {
-        column = column.child(alert(
-            p,
-            Some("No new flights were added"),
-            "These logs may already have been imported — flights are matched by model and start time.",
-            false,
-        ));
+    // Keyed siblings: the error banner appears and disappears.
+    if let Some(err) = &s.import_error {
+        form = form.child(alert(p, None, err, true).key("error-alert"));
     }
 
-    let warnings = parse_warnings(record.warnings.as_deref());
-    if !warnings.is_empty() {
-        column = column.child(warning_alert(p, &warnings));
-    }
-
-    column = column
+    form = form
+        .child(card::card(p, false).child(card_body).key("form-card"))
         .child(
             row()
                 .gap(8.0)
+                .key("form-actions")
+                .child({
+                    // The label stays the action name; the ellipsis only appears
+                    // while the request is in flight (the web shows a separate
+                    // busy view for that state).
+                    let base = if reimport { "Re-import" } else { "Import" };
+                    if s.vbar_saving {
+                        disabled_button(p, &format!("{base}…"), Variant::Primary)
+                    } else if !s.vbar_can_submit() {
+                        disabled_button(p, base, Variant::Primary)
+                    } else {
+                        button(p, base, Variant::Primary)
+                            .key("submit-vbar")
+                            .on_press(|s: &mut State| s.submit_vbar())
+                    }
+                })
                 .child(
-                    button(p, "View flights", Variant::Primary)
-                        .on_press(|s: &mut State| s.view_flights()),
-                )
-                .child(
-                    button(p, "Import more", Variant::Outline)
-                        .on_press(|s: &mut State| s.import_more()),
+                    button(p, "Cancel", Variant::Ghost)
+                        .on_press(|s: &mut State| s.import_back()),
                 ),
         );
 
-    column
+    form
 }
 
-/// `py-12 text-center` paragraph used by the web's loading states.
-fn centered_note(message: &str, color: Color) -> El {
-    row()
-        .w_full()
-        .py(48.0)
-        .center()
-        .child(text(message.to_owned()).font(theme::PARAGRAPH).color(color))
-}
