@@ -124,7 +124,7 @@ pub fn is_continuation_flight(prev: ContinuationPrev, next: ContinuationNext) ->
 mod tests {
     use super::*;
     use crate::import::types::ParsedTelemetryPoint;
-    use chrono::{NaiveDate, TimeZone};
+    use chrono::NaiveDate;
 
     fn point(current: f64, voltage: f64, charge: f64, rpm: i64) -> ParsedTelemetryPoint {
         ParsedTelemetryPoint {
@@ -261,6 +261,6 @@ mod tests {
         let ts = chrono::DateTime::from_timestamp_millis(1_757_251_200_000)
             .expect("valid epoch")
             .naive_utc();
-        assert_eq!(ts.timestamp_millis(), 1_757_251_200_000);
+        assert_eq!(ts.and_utc().timestamp_millis(), 1_757_251_200_000);
     }
 }

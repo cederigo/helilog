@@ -4,13 +4,12 @@
 //! to [`rune::Latest`]; it runs on the shared worker pool. [`poll`] drains finished
 //! answers each frame and applies the newest one only.
 //!
-//! Each independent data source gets its own `Latest` slot: latest-wins is per slot, so
-//! sharing one slot between the dashboard and the connection test would silently drop
-//! whichever answer was overtaken.
+//! Each independent data source gets its own typed `Latest<T>` slot: latest-wins
+//! is per slot, so unrelated answers never drop each other.
 //!
-//! Data sources: the dashboard reads the app's own SQLite db (see [`crate::db`]) — one
-//! fresh connection per request, WAL mode so readers never block a writer. The HTTP
-//! client ([`crate::api::Api`]) survives only for the Settings connection smoke test.
+//! Data sources: the dashboard and import screens read and write the app's own
+//! SQLite db (see [`crate::db`]) — one fresh connection per request, WAL mode so
+//! readers never block a writer.
 //!
 //! The import screens add five more `Latest` sources. Import progress is *pushed*,
 //! not polled: each running pipeline pushes throttled snapshots onto
@@ -49,7 +48,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune::{Latest, TextEdit, Tx, Waker};
 
-use crate::api::Api;
 use crate::config::Config;
 use crate::db::{self, batteries, flights, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
@@ -119,62 +117,48 @@ pub enum ImportStep {
     Vbar,
 }
 
-/// Which background import work a [`FetchOutcome::ImportAction`] result belongs to.
-/// The result's `i64` is the affected import id: the new row for
-/// [`EdgeTxStart`](Self::EdgeTxStart) / [`VbarStart`](Self::VbarStart), the target
-/// row for the rest (`0` for [`Manual`](Self::Manual), which creates no row).
-/// The kind also says which slot the result arrived on — kinds are unique per
-/// slot, so [`State::poll`] can route every slot's answer through one handler.
+/// Which fast form action landed on [`State::import_action`].
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ImportActionKind {
+pub enum FormActionKind {
     /// Save the manual entry form as a flight (no import row).
     Manual,
     /// Start an EdgeTX import: create the row + save the raw files.
     EdgeTxStart,
-    /// Run parse → persist for the given (already started) import.
-    EdgeTxPipeline(i64),
     /// Start a VBar Cloud import: create the row + record its directory (the
-    /// flights are downloaded by [`VbarPipeline`](Self::VbarPipeline)).
+    /// flights are downloaded on [`State::import_pipeline`]).
     VbarStart,
-    /// Run the VBar Cloud pipeline (login → download → parse → persist) for the
-    /// given (already started) import.
-    VbarPipeline(i64),
-    /// Re-import the given VBar row with fresh credentials (delete its entities,
-    /// re-run the pipeline).
-    VbarReimport(i64),
-    /// Re-import the given row (delete its entities, re-run the pipeline).
-    Reimport(i64),
-    /// Stop the given run: set its cancel token and confirm the `stopped` write.
-    Stop(i64),
-    /// Delete the given row (and its raw files).
-    Delete(i64),
 }
 
-/// What a background request returned, tagged so `poll` can route it to the right state.
-pub enum FetchOutcome {
-    /// `GET /api/models` → number of models; also serves as the connection smoke test.
-    Models(Result<usize, String>),
-    /// The bundled dashboard fetch.
-    Dashboard(Result<DashboardData, String>),
-    /// An import action's result, tagged with which action it was.
-    ImportAction((ImportActionKind, Result<i64, String>)),
-    /// The import history list (chooser screen).
-    ImportHistory(Result<Vec<ImportRecord>, String>),
+/// Which long-running import job landed on [`State::import_pipeline`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PipelineActionKind {
+    /// Run parse → persist for the given (already started) EdgeTX import.
+    EdgeTxPipeline(i64),
+    /// Run login → download → parse → persist for the given VBar import.
+    VbarPipeline(i64),
+    /// Re-import the given VBar row with fresh credentials.
+    VbarReimport(i64),
+    /// Re-import the given non-VBar row from saved raw files.
+    Reimport(i64),
+}
+
+impl PipelineActionKind {
+    fn import_id(self) -> i64 {
+        match self {
+            Self::EdgeTxPipeline(id)
+            | Self::VbarPipeline(id)
+            | Self::VbarReimport(id)
+            | Self::Reimport(id) => id,
+        }
+    }
 }
 
 pub struct State {
     pub route: Route,
     pub config: Config,
-    /// The HTTP client for the configured base URL, rebuilt when the URL changes.
-    /// Only the Settings connection smoke test uses it — every data source reads
-    /// the local db.
-    pub api: Option<Api>,
-    /// `None` until the first connection test lands; `Some(Ok(n))` / `Some(Err(msg))` after.
-    pub ping: Option<Result<usize, String>>,
     pub dashboard: DashboardLoad,
-    pub latest: Latest<FetchOutcome>,
     /// Dedicated slot for the dashboard fetch (latest-wins is per slot).
-    pub dashboard_latest: Latest<FetchOutcome>,
+    pub dashboard_latest: Latest<Result<DashboardData, String>>,
 
     // -- Import screens ------------------------------------------------------
     /// Which step of the import screen is shown.
@@ -191,6 +175,8 @@ pub struct State {
     /// The row whose delete confirmation is armed (two-step confirm — the web
     /// uses `window.confirm`, which has no native counterpart here).
     pub pending_delete: Option<i64>,
+    /// The row whose warnings list is expanded inline beneath it.
+    pub expanded_warnings: Option<i64>,
     /// True while a manual flight save is in flight (disables the manual form).
     pub manual_saving: bool,
     /// True while an EdgeTX phase 1 (row creation + raw-file save) is in flight
@@ -244,17 +230,17 @@ pub struct State {
 
     /// Dedicated slot for the fast form actions (manual save, phase 1 starts);
     /// the saving flags are cross-checked so no landing is superseded.
-    pub import_action: Latest<FetchOutcome>,
+    pub import_action: Latest<(FormActionKind, Result<i64, String>)>,
     /// Dedicated slot for import work (phase-2 pipelines, re-imports),
     /// serialized through [`State::pipeline_busy`].
-    pub import_pipeline: Latest<FetchOutcome>,
+    pub import_pipeline: Latest<(PipelineActionKind, Result<i64, String>)>,
     /// Dedicated slot for the Stop confirmation write — its own slot so a Stop
     /// never supersedes an in-flight pipeline's landing.
-    pub import_stop: Latest<FetchOutcome>,
+    pub import_stop: Latest<(i64, Result<(), String>)>,
     /// Dedicated slot for deletes, serialized through [`State::delete_busy`].
-    pub import_delete: Latest<FetchOutcome>,
+    pub import_delete: Latest<(i64, Result<(), String>)>,
     /// Dedicated slot for the history list.
-    pub import_history_latest: Latest<FetchOutcome>,
+    pub import_history_latest: Latest<Result<Vec<ImportRecord>, String>>,
 }
 
 impl State {
@@ -262,16 +248,14 @@ impl State {
         Self {
             route: Route::default(),
             config,
-            api: None,
-            ping: None,
             dashboard: DashboardLoad::default(),
-            latest: Latest::default(),
             dashboard_latest: Latest::default(),
             import_step: ImportStep::default(),
             import_history: Vec::new(),
             import_history_loading: false,
             import_error: None,
             pending_delete: None,
+            expanded_warnings: None,
             manual_saving: false,
             edgetx_saving: false,
             manual_model: TextEdit::default(),
@@ -305,30 +289,6 @@ impl State {
         self.waker = Some(waker);
     }
 
-    /// The API client for the configured base URL, rebuilding it when the URL changed.
-    fn ensure_api(&mut self) -> Result<Api, String> {
-        let base = self.config.api_base_url.trim_end_matches('/');
-        if self.api.as_ref().map(Api::base_url) != Some(base) {
-            self.api = Some(Api::new(base).map_err(|err| err.to_string())?);
-        }
-        Ok(self.api.clone().expect("api set above"))
-    }
-
-    /// Kick a connection smoke test against the configured API base URL.
-    pub fn test_connection(&mut self) {
-        let api = match self.ensure_api() {
-            Ok(api) => api,
-            Err(err) => {
-                self.ping = Some(Err(err));
-                return;
-            }
-        };
-        self.latest.request((), move |_| {
-            let outcome = api.list_models().map(|models| models.len()).map_err(|err| err.to_string());
-            FetchOutcome::Models(outcome)
-        });
-    }
-
     /// Start the dashboard fetch unless it already ran or is running.
     pub fn ensure_dashboard_started(&mut self) {
         if self.route == Route::Dashboard && matches!(self.dashboard, DashboardLoad::Idle) {
@@ -337,22 +297,23 @@ impl State {
     }
 
     /// (Re)fetch everything the dashboard screen shows from the local db.
+    /// Keeps existing `Ready` data visible until the new snapshot lands so
+    /// background refreshes never flash a loading placeholder.
     pub fn refresh_dashboard(&mut self) {
         let db_path = self.config.db_path.clone();
-        self.dashboard = DashboardLoad::Loading;
+        if !matches!(self.dashboard, DashboardLoad::Ready(_)) {
+            self.dashboard = DashboardLoad::Loading;
+        }
         self.dashboard_latest.request((), move |_| {
-            let outcome = (|| -> Result<DashboardData, String> {
-                // Fresh connection per request (WAL: reads never block a writer);
-                // migrations ran once at startup, so no migration work here.
-                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
-                let stats = stats::dashboard_stats(&mut conn).map_err(|err| err.to_string())?;
-                let recent_flights =
-                    flights::find_recent(&mut conn).map_err(|err| err.to_string())?;
-                let batteries =
-                    batteries::find_all_with_usage(&mut conn).map_err(|err| err.to_string())?;
-                Ok(DashboardData { stats, recent_flights, batteries })
-            })();
-            FetchOutcome::Dashboard(outcome)
+            // Fresh connection per request (WAL: reads never block a writer);
+            // migrations ran once at startup, so no migration work here.
+            let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+            let stats = stats::dashboard_stats(&mut conn).map_err(|err| err.to_string())?;
+            let recent_flights =
+                flights::find_recent(&mut conn).map_err(|err| err.to_string())?;
+            let batteries =
+                batteries::find_all_with_usage(&mut conn).map_err(|err| err.to_string())?;
+            Ok(DashboardData { stats, recent_flights, batteries })
         });
     }
 
@@ -384,6 +345,7 @@ impl State {
         self.import_step = step;
         self.import_error = None;
         self.pending_delete = None;
+        self.expanded_warnings = None;
     }
 
     /// Duration the manual form currently holds: `round(minutes * 60 + seconds)`
@@ -416,16 +378,16 @@ impl State {
                 Some("Enter a valid date: YYYY-MM-DD or YYYY-MM-DD HH:MM".to_owned());
             return;
         };
-        let db_path = self.config.db_path.clone();
+        let config = self.config.clone();
         let model = self.manual_model.text.trim().to_owned();
         let duration = self.manual_duration_seconds();
         self.manual_saving = true;
         self.import_error = None;
         self.import_action.request((), move |_| {
-            let outcome = service::create_manual_flight(&db_path, &model, date, duration)
+            let outcome = service::create_manual_flight(&config, &model, date, duration)
                 .map(|()| 0)
                 .map_err(|err| err.to_string());
-            FetchOutcome::ImportAction((ImportActionKind::Manual, outcome))
+            (FormActionKind::Manual, outcome)
         });
     }
 
@@ -446,7 +408,7 @@ impl State {
         self.import_action.request((), move |_| {
             let outcome = service::start_edge_tx_import(&config, &files)
                 .map_err(|err| err.to_string());
-            FetchOutcome::ImportAction((ImportActionKind::EdgeTxStart, outcome))
+            (FormActionKind::EdgeTxStart, outcome)
         });
     }
 
@@ -469,7 +431,7 @@ impl State {
             let outcome = service::reimport(&config, import_id, None, cancel, Some(sink))
                 .map(|()| import_id)
                 .map_err(|err| err.to_string());
-            FetchOutcome::ImportAction((ImportActionKind::Reimport(import_id), outcome))
+            (PipelineActionKind::Reimport(import_id), outcome)
         });
     }
 
@@ -491,9 +453,8 @@ impl State {
             let outcome = (|| -> Result<(), String> {
                 let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
                 db::imports::cancel(&mut conn, import_id).map_err(|err| err.to_string())
-            })()
-            .map(|()| import_id);
-            FetchOutcome::ImportAction((ImportActionKind::Stop(import_id), outcome))
+            })();
+            (import_id, outcome)
         });
     }
 
@@ -507,11 +468,8 @@ impl State {
         self.delete_busy = true;
         self.import_error = None;
         self.import_delete.request(id, move |import_id| {
-            let outcome =
-                service::delete_import(&config, import_id).map(|()| import_id).map_err(|err| {
-                    err.to_string()
-                });
-            FetchOutcome::ImportAction((ImportActionKind::Delete(import_id), outcome))
+            let outcome = service::delete_import(&config, import_id).map_err(|err| err.to_string());
+            (import_id, outcome)
         });
     }
 
@@ -519,6 +477,12 @@ impl State {
     pub fn toggle_delete_confirm(&mut self, id: i64) {
         self.pending_delete =
             if self.pending_delete == Some(id) { None } else { Some(id) };
+    }
+
+    /// Expand or collapse a row's inline warnings list.
+    pub fn toggle_warnings(&mut self, id: i64) {
+        self.expanded_warnings =
+            if self.expanded_warnings == Some(id) { None } else { Some(id) };
     }
 
     /// Open the manual entry form (the source picker's first card).
@@ -580,10 +544,13 @@ impl State {
         };
         let config = self.config.clone();
         self.import_error = None;
-        self.vbar_saving = true;
 
         if let Some(import_id) = self.vbar_reimport_id {
-            // Re-import: one work request; the credentials are consumed by it.
+            // Re-import: one pipeline job. Clear the credentials form right away
+            // (the copy moves into the worker closure) and do NOT hold `vbar_saving`,
+            // so unrelated fast form actions aren't blocked for the whole download.
+            self.clear_vbar_form();
+            self.go_step(ImportStep::Chooser);
             self.pipeline_busy = true;
             self.mark_row_running(import_id);
             let cancel = self.track_cancel(import_id);
@@ -594,13 +561,14 @@ impl State {
                     service::reimport(&config, import_id, Some(&creds), cancel, Some(sink))
                         .map(|()| import_id)
                         .map_err(|err| err.to_string());
-                FetchOutcome::ImportAction((ImportActionKind::VbarReimport(import_id), outcome))
+                (PipelineActionKind::VbarReimport(import_id), outcome)
             });
             return;
         }
 
         // Fresh import: phase 1 creates the row; phase 2 (fired from its
         // landing) needs the same credentials — keep the copy for the landing.
+        self.vbar_saving = true;
         let description = {
             let text = self.vbar_description.text.trim();
             if text.is_empty() {
@@ -615,7 +583,7 @@ impl State {
             let outcome =
                 service::start_vbar_import(&config, &creds, description.as_deref())
                     .map_err(|err| err.to_string());
-            FetchOutcome::ImportAction((ImportActionKind::VbarStart, outcome))
+            (FormActionKind::VbarStart, outcome)
         });
     }
 
@@ -633,11 +601,10 @@ impl State {
         }
     }
 
-    /// Remove one file from the drop form's list.
-    pub fn remove_edgetx_file(&mut self, index: usize) {
-        if index < self.edgetx_files.len() {
-            self.edgetx_files.remove(index);
-        }
+    /// Remove one file from the drop form's list by path (matching the row's
+    /// name-based identity).
+    pub fn remove_edgetx_file(&mut self, path: &Path) {
+        self.edgetx_files.retain(|existing| existing != path);
     }
 
     /// Empty the drop form's list (the web's "Clear all").
@@ -653,11 +620,8 @@ impl State {
             self.import_history_loading = true;
         }
         self.import_history_latest.request((), move |_| {
-            let outcome = (|| -> Result<Vec<ImportRecord>, String> {
-                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
-                db::imports::list(&mut conn).map_err(|err| err.to_string())
-            })();
-            FetchOutcome::ImportHistory(outcome)
+            let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+            db::imports::list(&mut conn).map_err(|err| err.to_string())
         });
     }
 
@@ -713,13 +677,10 @@ impl State {
         }
     }
 
-    /// Apply one import-action result; returns whether the view should re-render.
-    fn apply_import_action(
-        &mut self,
-        (kind, result): (ImportActionKind, Result<i64, String>),
-    ) -> bool {
+    /// Apply one fast form-action result; returns whether the view should re-render.
+    fn apply_form_action(&mut self, (kind, result): (FormActionKind, Result<i64, String>)) -> bool {
         match kind {
-            ImportActionKind::Manual => {
+            FormActionKind::Manual => {
                 self.manual_saving = false;
                 match result {
                     Ok(_) => {
@@ -727,13 +688,13 @@ impl State {
                         self.manual_date.text.clear();
                         self.manual_minutes.text.clear();
                         self.manual_seconds.text.clear();
-                        self.import_step = ImportStep::Chooser;
+                        self.go_step(ImportStep::Chooser);
                         self.refresh_dashboard();
                     }
                     Err(err) => self.import_error = Some(err),
                 }
             }
-            ImportActionKind::EdgeTxStart => {
+            FormActionKind::EdgeTxStart => {
                 self.edgetx_saving = false;
                 match result {
                     Ok(import_id) => {
@@ -755,13 +716,7 @@ impl State {
                     }
                 }
             }
-            ImportActionKind::EdgeTxPipeline(import_id) | ImportActionKind::VbarPipeline(import_id) => {
-                // The pipeline itself swallows `Cancelled` (the stop's `stopped`
-                // write is confirmed on its own slot), so a landing here is a
-                // real completion or error.
-                self.pipeline_done(import_id, result);
-            }
-            ImportActionKind::VbarStart => {
+            FormActionKind::VbarStart => {
                 self.vbar_saving = false;
                 match result {
                     Ok(import_id) => {
@@ -783,37 +738,53 @@ impl State {
                     }
                 }
             }
-            ImportActionKind::VbarReimport(import_id) => {
-                // The credentials were consumed by the request.
-                self.clear_vbar_form();
-                self.go_step(ImportStep::Chooser);
-                self.pipeline_done(import_id, result);
-            }
-            ImportActionKind::Reimport(import_id) => {
-                self.go_step(ImportStep::Chooser);
-                self.pipeline_done(import_id, result);
-            }
-            ImportActionKind::Stop(import_id) => match result {
-                Ok(_) => {
-                    self.running_cancels.remove(&import_id);
-                }
-                // The `stopped` write failed — the row is still running, so
-                // keep it stoppable and surface the error.
-                Err(err) => self.import_error = Some(err),
-            },
-            ImportActionKind::Delete(import_id) => {
-                self.delete_busy = false;
-                if self.pending_delete == Some(import_id) {
-                    self.pending_delete = None;
-                }
-                if let Err(err) = result {
-                    self.import_error = Some(err);
-                }
-                // Refresh history so the table reflects the delete (and shows
-                // anything that landed in the meantime).
-                self.refresh_history();
-            }
         }
+        true
+    }
+
+    /// Apply one pipeline/re-import landing; returns whether the view should re-render.
+    fn apply_pipeline_action(
+        &mut self,
+        (kind, result): (PipelineActionKind, Result<i64, String>),
+    ) -> bool {
+        let import_id = kind.import_id();
+        if matches!(kind, PipelineActionKind::VbarReimport(_) | PipelineActionKind::Reimport(_)) {
+            self.go_step(ImportStep::Chooser);
+        }
+        self.pipeline_done(import_id, result);
+        true
+    }
+
+    /// Apply one Stop confirmation write landing.
+    fn apply_stop_action(&mut self, (import_id, result): (i64, Result<(), String>)) -> bool {
+        match result {
+            Ok(()) => {
+                self.running_cancels.remove(&import_id);
+                // Partial flights persisted before the stop should reflect on the dashboard.
+                self.refresh_dashboard();
+            }
+            // The `stopped` write failed — the row is still running, so
+            // keep it stoppable and surface the error.
+            Err(err) => self.import_error = Some(err),
+        }
+        true
+    }
+
+    /// Apply one Delete landing.
+    fn apply_delete_action(&mut self, (import_id, result): (i64, Result<(), String>)) -> bool {
+        self.delete_busy = false;
+        if self.pending_delete == Some(import_id) {
+            self.pending_delete = None;
+        }
+        if self.expanded_warnings == Some(import_id) {
+            self.expanded_warnings = None;
+        }
+        if let Err(err) = result {
+            self.import_error = Some(err);
+        }
+        // Refresh history and dashboard so both reflect the cascaded delete.
+        self.refresh_history();
+        self.refresh_dashboard();
         true
     }
 
@@ -835,7 +806,7 @@ impl State {
                         service::run_edge_tx_pipeline(&config, import_id, cancel, Some(sink))
                             .map(|()| import_id)
                             .map_err(|err| err.to_string());
-                    FetchOutcome::ImportAction((ImportActionKind::EdgeTxPipeline(import_id), outcome))
+                    (PipelineActionKind::EdgeTxPipeline(import_id), outcome)
                 });
             }
             Some(creds) => {
@@ -844,15 +815,15 @@ impl State {
                         service::run_vbar_pipeline(&config, import_id, &creds, cancel, Some(sink))
                             .map(|()| import_id)
                             .map_err(|err| err.to_string());
-                    FetchOutcome::ImportAction((ImportActionKind::VbarPipeline(import_id), outcome))
+                    (PipelineActionKind::VbarPipeline(import_id), outcome)
                 });
             }
         }
     }
 
     /// Apply a pipeline/re-import landing: clear the busy flags and the run's
-    /// cancel token, then refresh history so the table shows the row's final
-    /// state. Errors surface on the chooser (the table is the only progress UI).
+    /// cancel token, then refresh history and dashboard so both reflect the
+    /// final state. Errors surface on the chooser (the table is the only progress UI).
     fn pipeline_done(&mut self, import_id: i64, result: Result<i64, String>) {
         self.pipeline_busy = false;
         self.running_cancels.remove(&import_id);
@@ -860,6 +831,7 @@ impl State {
             self.import_error = Some(err);
         }
         self.refresh_history();
+        self.refresh_dashboard();
     }
 
     /// Apply one history-list result; returns whether the view should re-render.
@@ -872,7 +844,7 @@ impl State {
             }
             Err(err) => {
                 self.import_error = Some(err);
-                false
+                true
             }
         }
     }
@@ -923,30 +895,26 @@ impl State {
 pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     state.ensure_dashboard_started();
     let mut changed = false;
-    if let Some(FetchOutcome::Models(result)) = state.latest.take() {
-        state.ping = Some(result);
-        changed = true;
-    }
-    if let Some(FetchOutcome::Dashboard(result)) = state.dashboard_latest.take() {
+    if let Some(result) = state.dashboard_latest.take() {
         state.dashboard = match result {
             Ok(data) => DashboardLoad::Ready(data),
             Err(err) => DashboardLoad::Error(err),
         };
         changed = true;
     }
-    if let Some(FetchOutcome::ImportAction(outcome)) = state.import_action.take() {
-        changed |= state.apply_import_action(outcome);
+    if let Some(outcome) = state.import_action.take() {
+        changed |= state.apply_form_action(outcome);
     }
-    if let Some(FetchOutcome::ImportAction(outcome)) = state.import_pipeline.take() {
-        changed |= state.apply_import_action(outcome);
+    if let Some(outcome) = state.import_pipeline.take() {
+        changed |= state.apply_pipeline_action(outcome);
     }
-    if let Some(FetchOutcome::ImportAction(outcome)) = state.import_stop.take() {
-        changed |= state.apply_import_action(outcome);
+    if let Some(outcome) = state.import_stop.take() {
+        changed |= state.apply_stop_action(outcome);
     }
-    if let Some(FetchOutcome::ImportAction(outcome)) = state.import_delete.take() {
-        changed |= state.apply_import_action(outcome);
+    if let Some(outcome) = state.import_delete.take() {
+        changed |= state.apply_delete_action(outcome);
     }
-    if let Some(FetchOutcome::ImportHistory(outcome)) = state.import_history_latest.take() {
+    if let Some(outcome) = state.import_history_latest.take() {
         changed |= state.apply_import_history(outcome);
     }
 
@@ -1000,35 +968,9 @@ fn push_unique_by_name(files: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-/// EdgeTX writes `<MODEL NAME>-YYYY-MM-DD-HHMMSS.csv`; the parser skips any file
-/// that does not match this, so the drop form warns about them up front (the web's
-/// `isEdgetxName`). The model part is any non-empty text — dashes included.
-pub fn is_edgetx_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let Some(stem) = lower.strip_suffix(".csv") else { return false };
-    // stem = `<model>-YYYY-MM-DD-HHMMSS`: split off the four date chunks and
-    // require the model part to be non-empty, like the regex's leading `.+`.
-    let parts: Vec<&str> = stem.split('-').collect();
-    if parts.len() < 5 {
-        return false;
-    }
-    let split = parts.len() - 4;
-    if parts[..split].join("-").is_empty() {
-        return false;
-    }
-    [
-        (parts[split], 4),
-        (parts[split + 1], 2),
-        (parts[split + 2], 2),
-        (parts[split + 3], 6),
-    ]
-    .iter()
-    .all(|(part, len)| part.len() == *len && part.bytes().all(|b| b.is_ascii_digit()))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ImportActionKind, ImportProgressEvent, ImportStep, State, is_edgetx_name, poll};
+    use super::{FormActionKind, ImportProgressEvent, ImportStep, State, poll};
     use super::super::db::imports::{ImportCounts, ImportRecord, ImportStatus};
     use crate::config::Config;
     use crate::db::testutil::TempDb;
@@ -1038,10 +980,9 @@ mod tests {
 
     fn state_on(name: &str) -> (TempDb, State) {
         let db = TempDb::new(name);
-        let config = Config {
-            api_base_url: String::new(),
-            db_path: db.path().to_path_buf(),
-        };
+        let data_dir = db.path().parent().expect("temp db dir").to_path_buf();
+        let mut config = Config::for_data_dir(data_dir);
+        config.db_path = db.path().to_path_buf();
         (db, State::new(config))
     }
 
@@ -1064,26 +1005,6 @@ mod tests {
             finished_at: None,
             counts: ImportCounts::default(),
         }
-    }
-
-    #[test]
-    fn edgetx_names_match_the_parser_pattern() {
-        assert!(is_edgetx_name("Logo 700-2026-12-20-143059.csv"));
-        assert!(is_edgetx_name("logo-2026-01-02-030405.CSV"));
-        // The model name may itself contain dashes.
-        assert!(is_edgetx_name("Logo 700X-Team-2026-12-20-143059.csv"));
-    }
-
-    #[test]
-    fn other_names_are_flagged() {
-        assert!(!is_edgetx_name("logo.csv"));
-        assert!(!is_edgetx_name("Logo 700-2026-12-20.csv"));
-        assert!(!is_edgetx_name("Logo 700-26-12-20-143059.csv")); // 2-digit year
-        assert!(!is_edgetx_name("-2026-12-20-143059.csv")); // empty model name
-        assert!(!is_edgetx_name("notes.txt"));
-        assert!(!is_edgetx_name("2026-12-20-143059.csv")); // no model part
-        // Digit-only pattern, like the web regex: calendar-invalid parts still match.
-        assert!(is_edgetx_name("Logo 700-2026-13-20-143059.csv"));
     }
 
     #[test]
@@ -1112,7 +1033,7 @@ mod tests {
         assert!(s.running_cancels.contains_key(&7));
 
         // The Stop confirmation lands: the token is dropped.
-        s.apply_import_action((ImportActionKind::Stop(7), Ok(7)));
+        s.apply_stop_action((7, Ok(())));
         assert!(!s.running_cancels.contains_key(&7));
     }
 
@@ -1123,7 +1044,7 @@ mod tests {
         let token = s.track_cancel(7);
         s.stop_import(7);
 
-        s.apply_import_action((ImportActionKind::Stop(7), Err("db is locked".to_owned())));
+        s.apply_stop_action((7, Err("db is locked".to_owned())));
 
         // The `stopped` write failed — the row is still running in the db, so
         // the token must stay and the error must surface.
@@ -1175,7 +1096,7 @@ mod tests {
         s.edgetx_saving = true;
         s.pipeline_busy = true;
 
-        s.apply_import_action((ImportActionKind::EdgeTxStart, Err("no files".to_owned())));
+        s.apply_form_action((FormActionKind::EdgeTxStart, Err("no files".to_owned())));
 
         // No row was created, so phase 2 must not run: both flags clear.
         assert!(!s.edgetx_saving);
@@ -1191,7 +1112,7 @@ mod tests {
         s.edgetx_saving = true;
         s.pipeline_busy = true;
 
-        s.apply_import_action((ImportActionKind::EdgeTxStart, Ok(11)));
+        s.apply_form_action((FormActionKind::EdgeTxStart, Ok(11)));
 
         // User navigation wins: stay on the manual form, but phase 2 still
         // runs (the table shows the row when the user comes back).
@@ -1208,7 +1129,7 @@ mod tests {
         s.edgetx_saving = true;
         s.pipeline_busy = true;
 
-        s.apply_import_action((ImportActionKind::EdgeTxStart, Ok(12)));
+        s.apply_form_action((FormActionKind::EdgeTxStart, Ok(12)));
 
         // The chooser *is* the progress UI: the new row appears in the table and
         // the run gets a cancel token (its Stop is available right away). The
@@ -1288,8 +1209,40 @@ mod tests {
     fn history_errors_surface_on_the_chooser() {
         let (_db, mut s) = state_on("history-error");
         let changed = s.apply_import_history(Err("db gone".to_owned()));
-        assert!(!changed);
+        assert!(changed);
         assert_eq!(s.import_error.as_deref(), Some("db gone"));
         assert!(!s.import_history_loading);
+    }
+
+    #[test]
+    fn vbar_reimport_does_not_hold_vbar_saving_flag() {
+        let (_db, mut s) = state_on("vbar-reimport-busy");
+        s.import_history.push(record(4, ImportStatus::Stopped));
+        s.vbar_reimport_id = Some(4);
+        s.vbar_username.text = "pilot".to_owned();
+        s.vbar_password.text = "secret".to_owned();
+
+        s.submit_vbar();
+
+        assert!(s.pipeline_busy);
+        assert!(!s.vbar_saving, "fast form flag must stay clear during re-import pipeline");
+        assert!(s.vbar_username.text.is_empty() && s.vbar_password.text.is_empty());
+        assert_eq!(s.import_step, ImportStep::Chooser);
+    }
+
+    #[test]
+    fn pipeline_delete_and_stop_refresh_dashboard() {
+        let (_db, mut s) = state_on("refresh-dashboard-on-import");
+        assert!(matches!(s.dashboard, super::DashboardLoad::Idle));
+        s.pipeline_done(1, Ok(1));
+        assert!(matches!(s.dashboard, super::DashboardLoad::Loading));
+
+        s.dashboard = super::DashboardLoad::Idle;
+        s.apply_delete_action((2, Ok(())));
+        assert!(matches!(s.dashboard, super::DashboardLoad::Loading));
+
+        s.dashboard = super::DashboardLoad::Idle;
+        s.apply_stop_action((3, Ok(())));
+        assert!(matches!(s.dashboard, super::DashboardLoad::Loading));
     }
 }

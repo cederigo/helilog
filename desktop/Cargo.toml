@@ -2,6 +2,7 @@
 name = "helilog-desktop"
 version = "0.1.0"
 edition = "2024"
+default-run = "helilog-desktop"
 
 [features]
 hot = ["rune/hot"]
@@ -11,7 +12,7 @@ hot = ["rune/hot"]
 # `native-file-dialog`: the import screens' "Choose files"/"Choose folder" buttons need it —
 # without it every dialog request fails immediately (XDG portal FileChooser on Linux).
 rune = { git = "https://github.com/anomalyco/rune", rev = "17be09df2af486676d14bf7e121fe639dd05652b", features = ["native-file-dialog"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
 # VBar Cloud import: the vstabi.info pages are server-rendered HTML (no JSON API).
 scraper = "0.29"
 regex = "1"

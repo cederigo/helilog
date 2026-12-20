@@ -198,6 +198,7 @@ fn resolve_models(
                     .returning(model::id)
                     .get_result::<i64>(conn)?;
                 created += 1;
+                model_by_key.insert(key, id);
                 id
             }
         };
@@ -390,11 +391,6 @@ mod tests {
             #[diesel(sql_type = diesel::sql_types::BigInt)]
             count: i64,
         }
-        #[derive(QueryableByName)]
-        struct BatteryRow {
-            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-            battery_id: Option<i64>,
-        }
         let tagged: i64 = diesel::sql_query(
             "SELECT COUNT(*) AS count FROM model WHERE import_id = ? AND name = 'logo-700'",
         )
@@ -491,5 +487,33 @@ mod tests {
         assert_eq!(record.status, ImportStatus::Complete);
         assert_eq!(record.counts.flights, 3);
         assert_eq!(record.counts.models, 1);
+    }
+
+    /// Two model spellings that normalize to the same key within a single import
+    /// batch must resolve to one created model (not insert duplicates).
+    #[test]
+    fn dedupes_normalized_models_within_single_import() {
+        let fixture = fixture("persist-dedupe-models");
+        let mut parsed = ParsedImport::default();
+        parsed.models.push(ParsedModel { name: "Logo 700".to_owned() });
+        parsed.models.push(ParsedModel { name: "logo-700".to_owned() });
+        parsed.flights.push(flight("Logo 700", ts(2026, 8, 18, 11, 31), 120));
+        parsed.flights.push(flight("logo-700", ts(2026, 8, 18, 11, 45), 130));
+
+        let mut reporter = ProgressReporter::new(
+            fixture.db.connect(),
+            fixture.import_id,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let summary = persist_parsed_import(&mut reporter, fixture.import_id, &parsed)
+            .expect("persist deduped models");
+
+        assert_eq!(summary.models_created, 1, "same normalized key creates one model");
+        assert_eq!(summary.flights_created, 2);
+        let record = imports::find(&mut fixture.db.connect(), fixture.import_id)
+            .expect("find")
+            .expect("row exists");
+        assert_eq!(record.counts.models, 1);
+        assert_eq!(record.counts.flights, 2);
     }
 }

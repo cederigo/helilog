@@ -36,7 +36,7 @@ use super::progress::{ProgressReporter, ProgressSink};
 use super::types::{local_naive_to_utc, ParsedImport};
 use super::vbar;
 use super::ImportError;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::db::{self, schema::{battery, flight, flight_telemetry_point, model}, DbError};
 
 /// The parser key for EdgeTX imports (the backend's `parsers` map key).
@@ -45,10 +45,10 @@ pub const FORMAT_EDGETX: &str = "edgetx";
 /// The parser key for VBar Cloud imports (the backend's `parsers` map key).
 pub const FORMAT_VBAR: &str = "vbar_v2";
 
-/// `<config dir>/imports/<id>_<format>/` — where an import's raw files live
+/// `<data_dir>/imports/<id>_<format>/` — where an import's raw files live
 /// (the backend's `data/imports/<id>_<format>`).
-fn import_dir(import_id: i64, format: &str) -> PathBuf {
-    config::imports_dir().join(format!("{import_id}_{format}"))
+fn import_dir(config: &Config, import_id: i64, format: &str) -> PathBuf {
+    config.imports_dir().join(format!("{import_id}_{format}"))
 }
 
 /// Copy every dropped file into `dir`, keyed by its file name (the name carries
@@ -156,7 +156,7 @@ pub fn start_edge_tx_import(config: &Config, files: &[PathBuf]) -> Result<i64, I
     let mut conn = db::connect(&config.db_path)?;
     let import_id = db::imports::create(&mut conn, FORMAT_EDGETX, None)?;
 
-    let dir = import_dir(import_id, FORMAT_EDGETX);
+    let dir = import_dir(config, import_id, FORMAT_EDGETX);
     let setup: Result<(), ImportError> = (|| {
         save_files(&dir, files)?;
         let dir_str = dir.to_str().ok_or_else(|| {
@@ -214,7 +214,7 @@ pub fn start_vbar_import(
     let mut conn = db::connect(&config.db_path)?;
     let import_id = db::imports::create(&mut conn, FORMAT_VBAR, description)?;
 
-    let dir = import_dir(import_id, FORMAT_VBAR);
+    let dir = import_dir(config, import_id, FORMAT_VBAR);
     let setup: Result<(), ImportError> = (|| {
         fs::create_dir_all(&dir)?;
         let dir_str = dir.to_str().ok_or_else(|| {
@@ -371,7 +371,7 @@ pub fn parse_manual_date(input: &str) -> Option<NaiveDateTime> {
 /// normalized name and insert the flight — no import row, mirroring the web's
 /// `POST /api/flights` (`ManualFlightForm.tsx`'s `resolveModelId` + create).
 pub fn create_manual_flight(
-    db_path: &Path,
+    config: &Config,
     model_name: &str,
     date: NaiveDateTime,
     duration_seconds: i64,
@@ -384,7 +384,7 @@ pub fn create_manual_flight(
         return Err(ImportError::Pipeline("Duration must be positive".to_owned()));
     }
 
-    let mut conn = db::connect(db_path)?;
+    let mut conn = db::connect(&config.db_path)?;
     let key = persist::normalize_model_name(name);
     let existing: Vec<(i64, String)> = model::table
         .select((model::id, model::name))

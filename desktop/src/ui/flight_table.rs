@@ -1,12 +1,13 @@
 //! Flight table mirroring `apps/frontend/src/components/FlightTable.tsx`: an uppercase
 //! `text-xs` header row over `text-sm` rows with hairline separators and a hover fill.
 
-use rune::{Color, El, col, el, row, text};
+use rune::{Color, El, col, row, text};
 
 use crate::db::flights::Flight;
 use crate::format;
 
-use super::theme::{BODY_MEDIUM, NUMBER, Palette, TABLE_HEAD};
+use super::table::{hairline, head_cell};
+use super::theme::{BODY_MEDIUM, NUMBER, Palette};
 
 /// Fixed column widths in points (content + `px-4` padding, header included); the
 /// Model column absorbs the remaining width.
@@ -25,20 +26,6 @@ const COLUMNS: [(&str, Option<f32>); 6] = [
     ("Max Power", Some(COL_POWER)),
     ("Charge Used", Some(COL_CHARGE)),
 ];
-
-/// One header cell: `h-12 px-4`, vertically centered, uppercase muted caption.
-fn head_cell(p: &Palette, label: &str, width: Option<f32>) -> El {
-    let mut cell = row()
-        .h(48.0)
-        .px(16.0)
-        .center_y()
-        .child(text(label.to_uppercase()).font(TABLE_HEAD).color(p.muted_foreground));
-    cell = match width {
-        Some(w) => cell.w(w),
-        None => cell.grow(1.0),
-    };
-    cell
-}
 
 /// One data row: `px-4 py-4` cells, tabular numerals, `hover:bg-muted/50` fill.
 fn data_row(p: &Palette, flight: &Flight) -> El {
@@ -70,10 +57,6 @@ fn numeric(p: &Palette, value: String) -> El {
 /// Muted numeric cell text (`tabular-nums text-muted-foreground`).
 fn muted_numeric(p: &Palette, value: String) -> El {
     text(value).font(NUMBER).color(p.muted_foreground)
-}
-
-fn hairline(p: &Palette) -> El {
-    el().w_full().h(1.0).fill(p.border)
 }
 
 /// The whole table: header row, hairline, then one hairline-separated row per flight.

@@ -1,26 +1,20 @@
 #![forbid(unsafe_code)]
 
-//! HeliLog desktop — a Rune (GPU-rendered Rust UI) client that owns its local SQLite
-//! database: the dashboard reads from `<config dir>/helilog.db` (migrations run at
-//! startup) instead of the backend HTTP API, so the app can eventually stand alone.
-//! The backend itself stays TypeScript + Docker; `api.rs` (HTTP client) survives only
-//! for the Settings connection smoke test until that moves to the db too.
+//! HeliLog desktop binary entry point. See [`helilog_desktop`] for the library
+//! modules (`config`, `db`, `import`, `state`, `ui`, `view`).
 
-mod api;
-mod config;
-mod db;
-mod format;
-mod import;
-mod state;
-mod ui;
-mod view;
-
+use helilog_desktop::{config, db, state, view};
 use rune::{App, AppSpec, Tx};
 
-use crate::state::State;
+use helilog_desktop::state::State;
 
 fn main() {
     let config = config::Config::load();
+    eprintln!(
+        "HeliLog: data dir = {} (db = {})",
+        config.data_dir.display(),
+        config.db_path.display()
+    );
 
     // Apply pending db migrations once at startup (idempotent). A failure here is
     // non-fatal: the dashboard surfaces its own error when it opens the db.
@@ -42,7 +36,6 @@ fn main() {
     // every slot (each one needs its own) and keeps a copy for the import
     // pipelines' progress sink, `poll` drains finished answers each frame.
     spec.setup = Some(|s: &mut State, waker| {
-        s.latest.set_waker(waker.clone());
         s.dashboard_latest.set_waker(waker.clone());
         s.import_action.set_waker(waker.clone());
         s.import_pipeline.set_waker(waker.clone());

@@ -6,6 +6,7 @@ pub mod card;
 pub mod flight_table;
 pub mod import;
 pub mod nav;
+pub mod table;
 pub mod theme;
 
 pub use theme::palette;

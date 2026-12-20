@@ -1,49 +1,85 @@
-//! Persisted user config: `%APPDATA%\HeliLog\config.toml` on Windows,
-//! `$XDG_CONFIG_HOME/HeliLog/config.toml` (or `~/.config/HeliLog`) elsewhere.
+//! Persisted user configuration and data-directory resolution.
+//!
+//! All persistent desktop state lives under a single `data_dir`:
+//! - `<data_dir>/config.toml` — optional user overrides
+//! - `<data_dir>/helilog.db` — SQLite database (plus `-wal` / `-shm` sidecars)
+//! - `<data_dir>/imports/` — raw files saved for each import (`<id>_<format>/`)
+//!
+//! Resolution order for `data_dir`:
+//! 1. `HELILOG_DATA_DIR` env var (when set and non-empty). In this mode the real
+//!    OS config directory is never read or written — ideal for dev runs, tests,
+//!    and the headless Rune visual loop.
+//! 2. OS config dir: `%APPDATA%\HeliLog` on Windows, `$XDG_CONFIG_HOME/HeliLog`
+//!    (or `~/.config/HeliLog`) elsewhere.
 
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_API_BASE_URL: &str = "http://localhost:3000";
+/// Environment variable that overrides the entire desktop data directory
+/// (`config.toml`, `helilog.db`, and `imports/`).
+pub const DATA_DIR_ENV: &str = "HELILOG_DATA_DIR";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Backend server root, without the `/api` suffix (matches `VITE_API_URL`).
-    /// Only used by the Settings connection test; the dashboard reads the local db.
-    pub api_base_url: String,
+    /// Resolved runtime directory holding `config.toml`, the default db, and `imports/`.
+    #[serde(skip)]
+    pub data_dir: PathBuf,
     /// Local SQLite database the desktop reads and owns (schema migrations run at
-    /// startup). Defaults to `<config dir>/helilog.db`.
-    #[serde(default = "default_db_path")]
+    /// startup). Defaults to `<data_dir>/helilog.db`.
     pub db_path: PathBuf,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self {
-            api_base_url: DEFAULT_API_BASE_URL.to_owned(),
-            db_path: default_db_path(),
-        }
+        Self::for_data_dir(default_data_dir())
     }
 }
 
 impl Config {
-    pub fn path() -> PathBuf {
-        config_dir().join("config.toml")
+    /// Build a default config rooted at `data_dir` (no disk read).
+    pub fn for_data_dir(data_dir: PathBuf) -> Self {
+        let db_path = data_dir.join("helilog.db");
+        Self { data_dir, db_path }
     }
 
-    /// Load config from disk, falling back to defaults on any error.
+    /// Path to `config.toml` inside this config's `data_dir`.
+    pub fn config_path(&self) -> PathBuf {
+        self.data_dir.join("config.toml")
+    }
+
+    /// `<data_dir>/imports` — where each import's raw files are saved
+    /// (`<id>_<format>/` per import; see `crate::import::service`).
+    pub fn imports_dir(&self) -> PathBuf {
+        self.data_dir.join("imports")
+    }
+
+    /// Load config from the resolved `data_dir` (`HELILOG_DATA_DIR` if set and
+    /// non-empty, otherwise the OS config dir), falling back to defaults on any error.
     pub fn load() -> Self {
-        fs::read_to_string(Self::path())
+        Self::load_from(resolve_data_dir())
+    }
+
+    /// Load config from an explicit `data_dir` without touching the OS config dir.
+    pub fn load_from(data_dir: PathBuf) -> Self {
+        let defaults = Self::for_data_dir(data_dir.clone());
+        let config_path = defaults.config_path();
+        let mut cfg = fs::read_to_string(config_path)
             .ok()
             .and_then(|raw| toml::from_str::<Config>(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or(defaults);
+        cfg.data_dir = data_dir;
+        if cfg.db_path.as_os_str().is_empty() {
+            cfg.db_path = cfg.data_dir.join("helilog.db");
+        }
+        cfg
     }
 
+    #[allow(dead_code)] // Used once Settings UI persists config overrides.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::path();
+        let path = self.config_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -52,7 +88,20 @@ impl Config {
     }
 }
 
-fn config_dir() -> PathBuf {
+/// Resolve the runtime data directory: `HELILOG_DATA_DIR` if set and non-empty,
+/// else the OS config directory.
+pub fn resolve_data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os(DATA_DIR_ENV)
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    default_data_dir()
+}
+
+/// The default OS config directory (`%APPDATA%\HeliLog` on Windows,
+/// `$XDG_CONFIG_HOME/HeliLog` or `~/.config/HeliLog` elsewhere).
+pub fn default_data_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -64,13 +113,39 @@ fn config_dir() -> PathBuf {
         .join("HeliLog")
 }
 
-/// `<config dir>/helilog.db` — the desktop's own database file.
-fn default_db_path() -> PathBuf {
-    config_dir().join("helilog.db")
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// `<config dir>/imports` — where each import's raw files are saved
-/// (`<id>_<format>/` per import; see `crate::import::service`).
-pub fn imports_dir() -> PathBuf {
-    config_dir().join("imports")
+    #[test]
+    fn load_from_uses_explicit_data_dir_and_derives_paths() {
+        let dir = PathBuf::from("/tmp/helilog-nonexistent-config-test-xyz");
+        let cfg = Config::load_from(dir.clone());
+        assert_eq!(cfg.data_dir, dir);
+        assert_eq!(cfg.db_path, dir.join("helilog.db"));
+        assert_eq!(cfg.imports_dir(), dir.join("imports"));
+        assert_eq!(cfg.config_path(), dir.join("config.toml"));
+    }
+
+    #[test]
+    fn load_from_ignores_legacy_api_base_url_and_sets_data_dir() {
+        let dir = std::env::temp_dir().join(format!("helilog-cfg-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let custom_db = dir.join("custom.db");
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                "api_base_url = \"http://localhost:3000\"\ndb_path = \"{}\"\n",
+                custom_db.display()
+            ),
+        )
+        .expect("write config");
+
+        let cfg = Config::load_from(dir.clone());
+        assert_eq!(cfg.data_dir, dir);
+        assert_eq!(cfg.db_path, custom_db);
+        assert_eq!(cfg.imports_dir(), dir.join("imports"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

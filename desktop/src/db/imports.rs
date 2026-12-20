@@ -203,7 +203,8 @@ pub fn set_raw_data_path(conn: &mut SqliteConnection, id: i64, path: &str) -> Re
 
 /// One import by id with its entity counts, `None` when the row does not exist.
 pub fn find(conn: &mut SqliteConnection, id: i64) -> Result<Option<ImportRecord>, DbError> {
-    let row = diesel::sql_query(format!("{SELECT_WITH_COUNTS} WHERE i.id = {id}"))
+    let row = diesel::sql_query(format!("{SELECT_WITH_COUNTS} WHERE i.id = ?"))
+        .bind::<diesel::sql_types::BigInt, _>(id)
         .load::<ImportRow>(conn)?
         .into_iter()
         .next();

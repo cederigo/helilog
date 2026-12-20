@@ -6,17 +6,22 @@
 //!   Requires the Diesel CLI:
 //!   `cargo install diesel_cli --no-default-features --features sqlite --locked`.
 //! - `schema --check` — fail (exit 1) if `src/db/schema.rs` is out of date.
+//! - `seed <data_dir> [--force]` — create/migrate `<data_dir>/helilog.db` and
+//!   insert a deterministic sample dataset (models, batteries, flights, and
+//!   complete/error/stopped import rows) for isolated visual verification.
+//!   Refuses the default OS config directory unless `--force` is passed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 
-use diesel::connection::SimpleConnection;
+use chrono::{TimeDelta, Utc};
 use diesel::prelude::*;
-use diesel::sqlite::SqliteConnection;
-use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-
-/// Same scripts the app embeds (path is relative to the crate root).
-const MIGRATIONS: EmbeddedMigrations = embed_migrations!("src/db/migrations");
+use helilog_desktop::config::{Config, default_data_dir};
+use helilog_desktop::db::{
+    self,
+    imports::ImportStatus,
+    schema::{battery, flight, import, model},
+};
 
 /// Schema file this tool regenerates, relative to the crate root.
 const SCHEMA_PATH: &str = "src/db/schema.rs";
@@ -32,10 +37,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("schema") => schema(&args[1..]),
+        Some("seed") => seed(&args[1..]),
         Some(other) => Err(format!(
-            "unknown task `{other}`; expected `schema` (see the source for details)"
+            "unknown task `{other}`; expected `schema` or `seed` (see the source for details)"
         )),
-        None => Err("usage: xtask schema [--check]".to_owned()),
+        None => Err("usage: xtask <schema [--check] | seed <data_dir> [--force]>".to_owned()),
     };
     if let Err(err) = result {
         eprintln!("xtask: {err}");
@@ -85,12 +91,11 @@ fn schema(args: &[String]) -> Result<(), String> {
     result
 }
 
-/// Apply the embedded migrations to a scratch db and run `diesel print-schema` on it.
+/// Apply the embedded migrations to a scratch db (via the app's own `db::open`)
+/// and run `diesel print-schema` on it.
 fn generate_schema(scratch_db: &Path) -> Result<String, String> {
     let scratch_path_str = source_path(scratch_db)?;
-    let mut conn = open_with_pragmas(&scratch_path_str)?;
-    conn.run_pending_migrations(MIGRATIONS)
-        .map_err(|err| format!("apply migrations to scratch db: {err}"))?;
+    let conn = db::open(scratch_db).map_err(|err| format!("open scratch db: {err}"))?;
     drop(conn);
 
     let output = Command::new("diesel")
@@ -120,21 +125,214 @@ fn generate_schema(scratch_db: &Path) -> Result<String, String> {
     Ok(format!("{SCHEMA_HEADER}\n\n{}\n", body.trim_end_matches('\n')))
 }
 
-fn schema_file_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SCHEMA_PATH)
+fn seed(args: &[String]) -> Result<(), String> {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut force = false;
+    for arg in args {
+        if arg == "--force" {
+            force = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("unexpected flag `{arg}`"));
+        } else if data_dir.is_none() {
+            data_dir = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument `{arg}`"));
+        }
+    }
+    let data_dir = data_dir.ok_or_else(|| "usage: xtask seed <data_dir> [--force]".to_owned())?;
+
+    let default_dir = default_data_dir();
+    if !force && paths_refer_to_same_dir(&data_dir, &default_dir) {
+        return Err(format!(
+            "refusing to seed the default user data dir ({}); pass an isolated dir or --force",
+            default_dir.display()
+        ));
+    }
+
+    let config = Config::for_data_dir(data_dir.clone());
+    std::fs::create_dir_all(config.imports_dir())
+        .map_err(|err| format!("create imports dir: {err}"))?;
+    let mut conn = db::open(&config.db_path).map_err(|err| format!("open db: {err}"))?;
+
+    let existing_flights: i64 = flight::table
+        .count()
+        .get_result(&mut conn)
+        .map_err(|err| format!("count existing flights: {err}"))?;
+    if existing_flights > 0 && !force {
+        return Err(format!(
+            "{} already contains {existing_flights} flight(s); pass a fresh dir or --force",
+            config.db_path.display()
+        ));
+    }
+
+    seed_fixture(&mut conn, &config.imports_dir())
+        .map_err(|err| format!("insert fixture rows: {err}"))?;
+    println!("seeded {}", config.db_path.display());
+    Ok(())
 }
 
-/// Open with the same connection pragmas the app uses (kept in sync with `db::connect`).
-fn open_with_pragmas(path: &str) -> Result<SqliteConnection, String> {
-    let mut conn = SqliteConnection::establish(path)
-        .map_err(|err| format!("open {path}: {err}"))?;
-    conn.batch_execute(
-        "PRAGMA journal_mode = WAL; \
-         PRAGMA foreign_keys = ON; \
-         PRAGMA busy_timeout = 5000;",
-    )
-    .map_err(|err| format!("set connection pragmas: {err}"))?;
-    Ok(conn)
+fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), diesel::result::Error> {
+    let now = Utc::now().naive_utc();
+    let complete_dir = imports_dir.join("1_edgetx").to_string_lossy().into_owned();
+    let error_dir = imports_dir.join("2_vbar_v2").to_string_lossy().into_owned();
+    let stopped_dir = imports_dir.join("3_edgetx").to_string_lossy().into_owned();
+
+    conn.transaction(|conn| {
+        let complete_id: i64 = diesel::insert_into(import::table)
+            .values((
+                import::format.eq("edgetx"),
+                import::description.eq(Some("SD card backup")),
+                import::raw_data_path.eq(&complete_dir),
+                import::created_at.eq(now - TimeDelta::days(3)),
+                import::updated_at.eq(now - TimeDelta::days(3)),
+                import::status.eq(ImportStatus::Complete.as_str()),
+                import::warnings.eq(Some(r#"["1 short bench log skipped"]"#)),
+                import::finished_at.eq(Some(now - TimeDelta::days(3))),
+            ))
+            .returning(import::id)
+            .get_result(conn)?;
+
+        let _error_id: i64 = diesel::insert_into(import::table)
+            .values((
+                import::format.eq("vbar_v2"),
+                import::description.eq(Some("VBar Cloud sync")),
+                import::raw_data_path.eq(&error_dir),
+                import::created_at.eq(now - TimeDelta::hours(12)),
+                import::updated_at.eq(now - TimeDelta::hours(12)),
+                import::status.eq(ImportStatus::Error.as_str()),
+                import::error_message.eq(Some("Login failed: invalid credentials")),
+                import::finished_at.eq(Some(now - TimeDelta::hours(12))),
+            ))
+            .returning(import::id)
+            .get_result(conn)?;
+
+        let _stopped_id: i64 = diesel::insert_into(import::table)
+            .values((
+                import::format.eq("vbar_v2"),
+                import::description.eq(None::<&str>),
+                import::raw_data_path.eq(&stopped_dir),
+                import::created_at.eq(now - TimeDelta::hours(2)),
+                import::updated_at.eq(now - TimeDelta::hours(2)),
+                import::status.eq(ImportStatus::Stopped.as_str()),
+                import::message.eq(Some("Downloading flight 250 of 569…")),
+                import::processed.eq(Some(250)),
+                import::total.eq(Some(569)),
+                import::warnings.eq(Some(r#"["1 short bench log skipped","2 rows missing voltage"]"#)),
+                import::finished_at.eq(Some(now - TimeDelta::hours(2))),
+            ))
+            .returning(import::id)
+            .get_result(conn)?;
+
+        let logo700: i64 = diesel::insert_into(model::table)
+            .values((
+                model::name.eq("Logo 700"),
+                model::maintenance_interval.eq(Some(20.0)),
+                model::import_id.eq(Some(complete_id)),
+                model::created_at.eq(now),
+                model::updated_at.eq(now),
+            ))
+            .returning(model::id)
+            .get_result(conn)?;
+
+        let logo550: i64 = diesel::insert_into(model::table)
+            .values((
+                model::name.eq("Logo 550SX"),
+                model::maintenance_interval.eq(Some(15.0)),
+                model::import_id.eq(Some(complete_id)),
+                model::created_at.eq(now),
+                model::updated_at.eq(now),
+            ))
+            .returning(model::id)
+            .get_result(conn)?;
+
+        let oxy3: i64 = diesel::insert_into(model::table)
+            .values((
+                model::name.eq("Oxy 3"),
+                model::maintenance_interval.eq(None::<f64>),
+                model::import_id.eq(Some(complete_id)),
+                model::created_at.eq(now),
+                model::updated_at.eq(now),
+            ))
+            .returning(model::id)
+            .get_result(conn)?;
+
+        let pack_a: i64 = diesel::insert_into(battery::table)
+            .values((
+                battery::name.eq("SLS 5000 12S #1"),
+                battery::capacity.eq(5000),
+                battery::cells.eq(12),
+                battery::import_id.eq(Some(complete_id)),
+                battery::created_at.eq(now),
+                battery::updated_at.eq(now),
+            ))
+            .returning(battery::id)
+            .get_result(conn)?;
+
+        let pack_b: i64 = diesel::insert_into(battery::table)
+            .values((
+                battery::name.eq("Tattu 4000 6S #2"),
+                battery::capacity.eq(4000),
+                battery::cells.eq(6),
+                battery::import_id.eq(Some(complete_id)),
+                battery::created_at.eq(now),
+                battery::updated_at.eq(now),
+            ))
+            .returning(battery::id)
+            .get_result(conn)?;
+
+        let pack_c: i64 = diesel::insert_into(battery::table)
+            .values((
+                battery::name.eq("Gens Ace 1800 4S #1"),
+                battery::capacity.eq(1800),
+                battery::cells.eq(4),
+                battery::import_id.eq(Some(complete_id)),
+                battery::created_at.eq(now),
+                battery::updated_at.eq(now),
+            ))
+            .returning(battery::id)
+            .get_result(conn)?;
+
+        let flights = [
+            (logo700, Some(pack_a), 2, 310, Some(2200), Some(3840.5), Some(3420.0)),
+            (logo700, Some(pack_a), 20, 295, Some(2180), Some(3610.0), Some(3210.0)),
+            (logo550, Some(pack_b), 26, 360, Some(2450), Some(2120.4), Some(2850.0)),
+            (logo700, Some(pack_a), 52, 325, Some(2210), Some(4015.2), Some(3560.0)),
+            (oxy3, Some(pack_c), 78, 240, Some(3400), Some(890.0), Some(1180.0)),
+            (logo550, Some(pack_b), 120, 345, Some(2410), Some(1980.0), Some(2710.0)),
+            (logo700, Some(pack_a), 240, 300, Some(2190), Some(3720.0), Some(3300.0)),
+            (oxy3, None, 800, 215, None, None, None),
+        ];
+
+        for (model_id, battery_id, hours_ago, duration, max_rpm, max_power, charge_used) in flights {
+            let flown_at = now - TimeDelta::hours(hours_ago);
+            diesel::insert_into(flight::table)
+                .values((
+                    flight::model_id.eq(model_id),
+                    flight::battery_id.eq(battery_id),
+                    flight::import_id.eq(Some(complete_id)),
+                    flight::date.eq(flown_at),
+                    flight::duration.eq(duration),
+                    flight::max_rpm.eq(max_rpm),
+                    flight::max_power.eq(max_power),
+                    flight::charge_used.eq(charge_used),
+                    flight::created_at.eq(flown_at),
+                    flight::updated_at.eq(flown_at),
+                ))
+                .execute(conn)?;
+        }
+        Ok(())
+    })
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn schema_file_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SCHEMA_PATH)
 }
 
 fn source_path(path: &Path) -> Result<String, String> {

@@ -222,7 +222,7 @@ fn recent_flights_card(flights: &[Flight], p: &Palette) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Not-implemented placeholder (keeps the connection test reachable until Settings exists)
+// Not-implemented placeholder for screens not yet ported from apps/frontend
 // ---------------------------------------------------------------------------
 
 fn placeholder(s: &State, p: &Palette) -> El {
@@ -231,32 +231,12 @@ fn placeholder(s: &State, p: &Palette) -> El {
         .gap(12.0)
         .child(text(s.route.title()).font(H1).color(p.foreground))
         .child(
-            text(&s.config.api_base_url)
-                .font(theme::CAPTION.mono())
+            text("This screen has not been ported to the desktop app yet.")
+                .font(theme::BODY)
                 .color(p.muted_foreground),
         )
-        .child(connection_row(s, p))
-}
-
-fn connection_row(s: &State, p: &Palette) -> El {
-    let status = match &s.ping {
-        None => "Not tested yet".to_owned(),
-        Some(Ok(count)) => format!("Connected — {count} model(s)"),
-        Some(Err(err)) => format!("Failed: {err}"),
-    };
-    row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
         .child(
-            button(p, "Test connection", Variant::Primary)
-                .on_press(|s: &mut State| s.test_connection()),
-        )
-        .child(
-            text(status).font(theme::BODY).color(if s.ping.as_ref().is_some_and(Result::is_err) {
-                p.punch
-            } else {
-                p.muted_foreground
-            }),
+            button(p, "Back to Dashboard", Variant::Outline)
+                .on_press(|s: &mut State| s.route = Route::Dashboard),
         )
 }

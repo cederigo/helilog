@@ -13,15 +13,17 @@
 //! ([`crate::state::poll`] drains them). The web's `window.confirm` has no
 //! counterpart here, so the history's delete uses a two-step inline confirm.
 
-use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, el, row, text, text_input};
+use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, row, text, text_input};
 
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::format;
+use crate::import::edgetx::parse_model_name;
 use crate::import::service;
 use crate::import::types::parse_warnings;
-use crate::state::{ImportStep, State, is_edgetx_name};
+use crate::state::{ImportStep, State};
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
+use crate::ui::table::{hairline, head_cell};
 use crate::ui::theme::{
     self, BODY, BODY_BOLD, BODY_MEDIUM, CAPTION, H2, NUMBER, Palette, SECTION,
 };
@@ -98,13 +100,13 @@ fn chooser(s: &State, p: &Palette) -> El {
     // card; here the state carries one shared error, shown above the card.
     if let Some(err) = &s.import_error {
         column = column
-            .child(el().h(theme::GAP).key("error-gap"))
+            .child(rune::el().h(theme::GAP).key("error-gap"))
             .child(alert(p, None, err, true).key("error-alert"));
     }
 
     if let Some(history) = history_card(s, p) {
         column = column
-            .child(el().h(theme::GAP).key("history-gap"))
+            .child(rune::el().h(theme::GAP).key("history-gap"))
             .child(history.key("history-card"));
     }
 
@@ -162,7 +164,8 @@ fn history_card(s: &State, p: &Palette) -> Option<El> {
     )
 }
 
-/// Fixed column widths in points; the action column absorbs the remaining width.
+/// Fixed column widths in points; the action column absorbs the remaining width
+/// on complete rows (and fits flush right on status rows).
 const COL_SOURCE: f32 = 110.0;
 const COL_DATE: f32 = 185.0;
 const COL_COUNT: f32 = 95.0;
@@ -184,25 +187,17 @@ fn history_table(s: &State, p: &Palette) -> El {
         if i > 0 {
             // Keyed by the row below it: prepending an import shifts every
             // separator down, and unkeyed siblings would reassign identity.
-            table = table
-                .child(el().w_full().h(1.0).fill(p.border).key(format!("sep-{}", record.id)));
+            table = table.child(hairline(p).key(format!("sep-{}", record.id)));
         }
         table = table.child(history_row(s, p, record));
+        if s.expanded_warnings == Some(record.id) {
+            let warnings = parse_warnings(record.warnings.as_deref());
+            if !warnings.is_empty() {
+                table = table.child(warnings_panel(p, record.id, &warnings));
+            }
+        }
     }
     table
-}
-
-fn head_cell(p: &Palette, label: &str, width: Option<f32>) -> El {
-    let mut cell = row()
-        .h(48.0)
-        .px(16.0)
-        .center_y()
-        .child(text(label.to_uppercase()).font(theme::TABLE_HEAD).color(p.muted_foreground));
-    cell = match width {
-        Some(w) => cell.w(w),
-        None => cell.grow(1.0),
-    };
-    cell
 }
 
 fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
@@ -236,46 +231,26 @@ fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
     // list on its progress/result screens; the table keeps the count visible).
     let warning_count = parse_warnings(record.warnings.as_deref()).len();
 
+    let is_complete = record.status == ImportStatus::Complete;
     match record.status {
         ImportStatus::Running => {
-            // The row *is* the progress UI: the message and processed/total
-            // stream in through the pushed progress events until the run flips
-            // to counts or an error.
             let message = record.message.clone().unwrap_or_else(|| "Working…".to_owned());
-            let progress = match record.total {
-                Some(total) if total > 0 => Some(format!("{}/{}", record.processed.unwrap_or(0), total)),
-                _ => None,
-            };
-            let mut status = row()
-                .gap(8.0)
-                .center_y()
-                .child(badge(p, "Running", BadgeTone::Running).key("status-badge"))
-                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
-            if let Some(progress) = progress {
-                status = status
-                    .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
-            }
-            if warning_count > 0 {
-                status = status
-                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
-            }
-            line = line.child(cell("status", None, status));
+            line = line.child(cell(
+                "status",
+                None,
+                status_content(p, "Running", BadgeTone::Running, &message, record.processed, record.total),
+            ));
         }
         ImportStatus::Error => {
             let message = record
                 .error_message
                 .clone()
                 .unwrap_or_else(|| "Something went wrong during import.".to_owned());
-            let mut status = row()
-                .gap(8.0)
-                .center_y()
-                .child(badge(p, "Error", BadgeTone::Error).key("status-badge"))
-                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
-            if warning_count > 0 {
-                status = status
-                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
-            }
-            line = line.child(cell("status", None, status));
+            line = line.child(cell(
+                "status",
+                None,
+                status_content(p, "Error", BadgeTone::Error, &message, None, None),
+            ));
         }
         ImportStatus::Stopped => {
             // `cancel` keeps the last progress fields, so the row shows where
@@ -284,24 +259,11 @@ fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
                 .message
                 .clone()
                 .unwrap_or_else(|| "Import stopped.".to_owned());
-            let progress = match record.total {
-                Some(total) if total > 0 => Some(format!("{}/{}", record.processed.unwrap_or(0), total)),
-                _ => None,
-            };
-            let mut status = row()
-                .gap(8.0)
-                .center_y()
-                .child(badge(p, "Stopped", BadgeTone::Stopped).key("status-badge"))
-                .child(text(message).font(BODY).color(p.muted_foreground).key("status-message"));
-            if let Some(progress) = progress {
-                status = status
-                    .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
-            }
-            if warning_count > 0 {
-                status = status
-                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("status-warnings"));
-            }
-            line = line.child(cell("status", None, status));
+            line = line.child(cell(
+                "status",
+                None,
+                status_content(p, "Stopped", BadgeTone::Stopped, &message, record.processed, record.total),
+            ));
         }
         ImportStatus::Complete => {
             line = line
@@ -311,14 +273,102 @@ fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
         }
     }
 
-    line = line.child(cell("actions", None, history_actions(s, p, record, warning_count)));
+    // Complete rows give remaining width to `actions` (aligning counts under the
+    // header). Status rows give remaining width to `status` and keep `actions`
+    // natural-width flush right so long messages have full breathing room.
+    let actions_cell = {
+        let mut c = row()
+            .key("actions")
+            .px(16.0)
+            .py(16.0)
+            .center_y()
+            .justify_end()
+            .child(history_actions(s, p, record, warning_count));
+        c = if is_complete { c.grow(1.0) } else { c.w_fit() };
+        c
+    };
+    line = line.child(actions_cell);
     // Rows are siblings too: a new import prepends, so key them by id (the
     // index would shift every other row's identity).
     line.key(format!("history-row-{}", record.id))
 }
 
+fn status_content(
+    p: &Palette,
+    label: &str,
+    tone: BadgeTone,
+    message: &str,
+    processed: Option<i64>,
+    total: Option<i64>,
+) -> El {
+    let progress = match total {
+        Some(total) if total > 0 => {
+            let done = processed.unwrap_or(0);
+            // Avoid redundant "Downloading flight 250 of 569… 250/569".
+            let already_in_message = message.contains(&format!("{done} of {total}"));
+            (!already_in_message).then(|| format!("{done}/{total}"))
+        }
+        _ => None,
+    };
+
+    let mut status = row().w_full().min_w(0.0).gap(8.0).center_y();
+    status = status.child(badge(p, label, tone).key("status-badge"));
+    status = status.child(
+        text(message.to_owned())
+            .font(BODY)
+            .color(p.muted_foreground)
+            .min_w(0.0)
+            .wrap()
+            .key("status-message"),
+    );
+    if let Some(progress) = progress {
+        status = status
+            .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
+    }
+    status
+}
+
 fn count_cell(p: &Palette, count: i64) -> El {
     text(count.to_string()).font(NUMBER).color(p.foreground)
+}
+
+/// Inline expandable list of non-fatal parser warnings rendered beneath an import row.
+fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
+    let mut items = col().w_full().gap(4.0);
+    for (i, warning) in warnings.iter().enumerate() {
+        items = items.child(
+            row()
+                .key(format!("warning-{import_id}-{i}"))
+                .w_full()
+                .gap(8.0)
+                .child(text("•").font(CAPTION).color(p.neon))
+                .child(
+                    text(warning.clone())
+                        .font(CAPTION)
+                        .color(p.muted_foreground)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    col()
+        .key(format!("history-warnings-{import_id}"))
+        .w_full()
+        .px(16.0)
+        .pb(12.0)
+        .child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.background)
+                .border(1.0, p.neon.alpha(0.35))
+                .child(text("WARNINGS").font(SECTION).color(p.neon))
+                .child(items),
+        )
 }
 
 /// The row's action links, per status (the table *is* the progress UI, so the
@@ -373,7 +423,19 @@ fn history_actions(
             );
     }
 
-    let mut actions = row().w_full().justify_end().center_y().gap(12.0);
+    let mut actions = row().justify_end().center_y().gap(12.0);
+    if warning_count > 0 {
+        let expanded = s.expanded_warnings == Some(id);
+        let arrow = if expanded { "▴" } else { "▾" };
+        let label = format!("{} {arrow}", warnings_label(warning_count));
+        actions = actions.child(
+            badge(p, &label, BadgeTone::Warning)
+                .hover_border(p.neon)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| s.toggle_warnings(id))
+                .key(format!("actions-warnings-{id}")),
+        );
+    }
 
     match record.status {
         ImportStatus::Running => {
@@ -411,12 +473,6 @@ fn history_actions(
             );
         }
         ImportStatus::Complete => {
-            // The counts fill their columns; the warnings badge rides along in
-            // the action cell (left of the links).
-            if warning_count > 0 {
-                actions = actions
-                    .child(badge(p, &warnings_label(warning_count), BadgeTone::Warning).key("actions-warnings"));
-            }
             actions = actions.child(
                 text_link(
                     "Re-import",
@@ -535,41 +591,29 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
 // ---------------------------------------------------------------------------
 
 fn manual_form(s: &State, p: &Palette) -> El {
-    let model = text_input(&s.manual_model, theme::BODY.lh(18.0))
-        .key("manual-model")
-        .single_line()
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .color(p.foreground)
-        .placeholder("e.g. Logo 700", p.muted_foreground)
-        .on_edit(|s: &mut State| &mut s.manual_model)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
+    let model = styled_text_input(p, "manual-model", &s.manual_model, |s: &mut State| {
+        &mut s.manual_model
+    })
+    .w_full()
+    .placeholder("e.g. Logo 700", p.muted_foreground)
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
 
-    let date = text_input(&s.manual_date, theme::BODY.lh(18.0))
-        .key("manual-date")
-        .single_line()
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .color(p.foreground)
-        .placeholder("YYYY-MM-DD or YYYY-MM-DD HH:MM", p.muted_foreground)
-        .on_edit(|s: &mut State| &mut s.manual_date)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
+    let date = styled_text_input(p, "manual-date", &s.manual_date, |s: &mut State| {
+        &mut s.manual_date
+    })
+    .w_full()
+    .placeholder("YYYY-MM-DD or YYYY-MM-DD HH:MM", p.muted_foreground)
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
 
-    let minutes = number_input(p, "manual-minutes", &s.manual_minutes, "min", |s: &mut State| {
+    let minutes = styled_text_input(p, "manual-minutes", &s.manual_minutes, |s: &mut State| {
         &mut s.manual_minutes
     })
+    .placeholder("min", p.muted_foreground)
     .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
-    let seconds = number_input(p, "manual-seconds", &s.manual_seconds, "sec", |s: &mut State| {
+    let seconds = styled_text_input(p, "manual-seconds", &s.manual_seconds, |s: &mut State| {
         &mut s.manual_seconds
     })
+    .placeholder("sec", p.muted_foreground)
     .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_manual());
 
     let duration = row()
@@ -654,13 +698,11 @@ fn field(p: &Palette, label: &str, control: El, hint: Option<&str>) -> El {
     column
 }
 
-/// One numeric form input (`type="number"` on the web), sharing the manual
-/// form's input styling.
-fn number_input(
+/// Shared single-line styled text input used across the import forms.
+fn styled_text_input(
     p: &Palette,
     key: &'static str,
     edit: &rune::TextEdit,
-    placeholder: &str,
     getter: impl for<'a> Fn(&'a mut State) -> &'a mut rune::TextEdit + Copy + 'static,
 ) -> El {
     text_input(edit, theme::BODY.lh(18.0))
@@ -672,7 +714,6 @@ fn number_input(
         .border(1.0, p.border)
         .radius(theme::RADIUS_CONTROL)
         .color(p.foreground)
-        .placeholder(placeholder, p.muted_foreground)
         .on_edit(getter)
 }
 
@@ -772,12 +813,13 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         .edgetx_files
         .iter()
         .filter(|path| {
-            !is_edgetx_name(
+            parse_model_name(
                 &path
                     .file_name()
                     .map(|n| n.to_string_lossy())
                     .unwrap_or_default(),
             )
+            .is_none()
         })
         .count();
     if skipped > 0 {
@@ -863,12 +905,13 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
         .py(8.0)
         .gap(4.0);
 
-    for (index, path) in s.edgetx_files.iter().enumerate() {
+    for path in &s.edgetx_files {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let matches = is_edgetx_name(&name);
+        let matches = parse_model_name(&name).is_some();
+        let path_to_remove = path.clone();
         // Keyed by file name: dropping or removing a file shifts the rest of
         // the list, and unkeyed siblings would reassign identity.
         list = list.child(
@@ -889,7 +932,7 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
                         .color(p.muted_foreground)
                         .cursor(Cursor::Pointer)
                         .hover_fill(p.row_hover)
-                        .on_press(move |s: &mut State| s.remove_edgetx_file(index)),
+                        .on_press(move |s: &mut State| s.remove_edgetx_file(&path_to_remove)),
                 ),
         );
     }
@@ -908,33 +951,19 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
 fn vbar_form(s: &State, p: &Palette) -> El {
     let reimport = s.vbar_reimport_id.is_some();
 
-    let username = text_input(&s.vbar_username, theme::BODY.lh(18.0))
-        .key("vbar-username")
-        .single_line()
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .color(p.foreground)
-        .on_edit(|s: &mut State| &mut s.vbar_username)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+    let username = styled_text_input(p, "vbar-username", &s.vbar_username, |s: &mut State| {
+        &mut s.vbar_username
+    })
+    .w_full()
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
 
     // Secure input: masked, no copy/undo, redacted in the a11y tree.
-    let password = text_input(&s.vbar_password, theme::BODY.lh(18.0))
-        .key("vbar-password")
-        .secure()
-        .single_line()
-        .w_full()
-        .h(36.0)
-        .px(12.0)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .radius(theme::RADIUS_CONTROL)
-        .color(p.foreground)
-        .on_edit(|s: &mut State| &mut s.vbar_password)
-        .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
+    let password = styled_text_input(p, "vbar-password", &s.vbar_password, |s: &mut State| {
+        &mut s.vbar_password
+    })
+    .secure()
+    .w_full()
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
 
     let mut card_body = col()
         .w_full()
@@ -944,17 +973,11 @@ fn vbar_form(s: &State, p: &Palette) -> El {
         .child(field(p, "vstabi.info username", username, None))
         .child(field(p, "Password", password, None));
     if !reimport {
-        let description = text_input(&s.vbar_description, theme::BODY.lh(18.0))
-            .key("vbar-description")
-            .single_line()
+        let description =
+            styled_text_input(p, "vbar-description", &s.vbar_description, |s: &mut State| {
+                &mut s.vbar_description
+            })
             .w_full()
-            .h(36.0)
-            .px(12.0)
-            .fill(p.background)
-            .border(1.0, p.border)
-            .radius(theme::RADIUS_CONTROL)
-            .color(p.foreground)
-            .on_edit(|s: &mut State| &mut s.vbar_description)
             .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_vbar());
         card_body = card_body.child(field(p, "Description (optional)", description, None));
     }
