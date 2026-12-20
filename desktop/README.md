@@ -18,47 +18,41 @@ trigger a rebuild and relaunch.
 
 ## Visual inspection (agent loop)
 
-Rune renders headlessly, so the UI can be checked without a window or display server:
+Rune renders headlessly, so the UI can be checked without a window or display server.
+The one loop is `rune dev` with `--snap-on-patch`:
 
 ```sh
-./snap.sh                     # cargo build + offscreen PNG, data-ready at t=2.5s
-OUT=x.png AT=5 ./snap.sh      # different output / capture time
-./snap.sh --tree tree.json    # plus element tree with layout rects and styles
+rune dev --no-interactive -- --snap-on-patch /tmp/opencode/helilog/desktop.png --realtime &
+# edit src/view.rs or src/ui/**/*.rs fn bodies; every patch publishes a fresh
+# PNG + JSON tree beside it and prints `rune-hot-pixels {"generation":N,...}`
 ```
 
-`snap.sh` wraps `helilog-desktop --snap --realtime --at N --size 1180x760 --scale 2`.
-`--realtime` is what gives the background HTTP fetches wall-clock time, so snapshots
-show data instead of the loading state. Any extra Rune tooling flag passes through
-(`--theme light`, `--script x.json --strip sheet.png`, `--video out.mp4`, ...).
+- fn-body edits hot-patch in place (~1 s measured, no rebuild or restart; app state,
+  scroll positions and springs are preserved).
+- structural edits (new struct/type, signature, import, trait impl, dependency
+  changes) trigger an automatic rebuild + relaunch; the relaunched app republishes
+  its snapshot, so the loop never stalls.
+- `rune dev` sets up the `hot` feature, the `rune-hot` profile and `RUNE_HOT=1`
+  itself; outside `rune dev`, `--snap-on-patch` needs `--hot` or `RUNE_HOT=1`
+  explicitly.
+- app args after `--` are forwarded through `dx serve --args=` (space-joined; an arg
+  containing whitespace is refused before dx starts).
+- if dx 0.7.10 is not installed, `rune dev` falls back to a watch-and-restart
+  `cargo run` loop; capture pixels with a raw one-shot run instead (below).
 
-`rune dev` (guarded hot reload via dx) watches the `rune.toml` patch globs and
-rebuilds/relaunches on changes. fn-body edits hot-patch in place in under a
-second with no rebuild or restart — the fast iteration loop is:
+To drive the running app headlessly, add `--hot-control <file>`: JSON commands written
+to the file are acted on and the loop republishes — `{"id":1,"tap":"log-flight"}`,
+`{"id":2,"scroll":[800,400,100]}`, `{"id":3,"pause":true}`, `{"id":4,"step":0.05}`,
+`{"id":5,"quit":true}`.
 
-```sh
-rune dev --no-interactive -- --realtime --inspect-socket /tmp/rune-helilog-inspect.sock &
-# edit src/view.rs, then capture pixels without restarting:
-rune inspect --socket /tmp/rune-helilog-inspect.sock snap out.png   # or the rune-inspect MCP tools
-```
+For a one-off capture outside the loop, the raw tooling flags work without any script:
+`./target/debug/helilog-desktop --snap out.png --realtime --at 2.5` (plus `--size`,
+`--scale`, `--theme`, `--tree`, ... as needed; `--realtime --at N` gives background
+loads wall-clock time so the shot shows data, not a loading state).
 
-dx hot-patches most fn-body edits, but may fall back to rebuild+relaunch for some
-edits (~4 s with a warm cache); the inspector socket survives relaunches because
-dx re-passes `--args` to the new app process. `--snap-on-patch` (needs
-`RUNE_HOT=1` or `--hot`) did not emit per-patch PNGs in testing here, so pixels
-come from `snap.sh` or the inspector socket.
-
-Inspect or drive a running app over the inspector socket:
-
-```sh
-./target/debug/helilog-desktop --realtime --inspect-socket /tmp/rune-helilog-inspect.sock &
-rune inspect --socket /tmp/rune-helilog-inspect.sock snap out.png
-rune inspect --socket /tmp/rune-helilog-inspect.sock tree
-```
-
-The repo-root `opencode.json` registers `rune inspect mcp` as the `rune-inspect` MCP
-server (tools: `rune_snap`, `rune_tree`, `rune_tree_diff`, `rune_input`, `rune_action`,
-`rune_wait`, `rune_clock`, `rune_windows`, `rune_a11y_audit`). Keep its socket path in
-sync with whatever the running app listens on.
+Verified end-to-end 2026-12-20 at pin `17be09df2af4` with dx 0.7.10: first snapshot
+on launch, per-patch PNG + tree on fn-body edits (generation 0 → 1 → 2 over an edit
+and its revert), PNG shows the rendered app.
 
 ## Build / check
 

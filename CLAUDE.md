@@ -106,21 +106,28 @@ docker-compose up  # Uses both
 ## Desktop app (Rune visual loop)
 
 `desktop/` is a Rune (GPU-rendered Rust UI) client for the same backend. Its UI is
-inspectable headlessly, no window or display server needed:
+inspectable headlessly, no window or display server needed. The one loop, from
+`desktop/`:
 
-- **One-shot:** `desktop/snap.sh` — builds + renders an offscreen PNG (~5 s;
-  `--realtime` lets backend data load first). Extra Rune tooling flags pass through
-  (`--tree`, `--theme light`, `--script`, ...). Env overrides: `OUT`, `AT`, `SIZE`,
-  `SCALE`, `THEME`.
-- **Iteration loop:** `rune dev --no-interactive -- --realtime --inspect-socket
-  /tmp/rune-helilog-inspect.sock` — dx hot-patches `src/view.rs` fn-body edits in place
-  (~0.8 s, no rebuild); recapture pixels with the `rune-inspect` MCP tools
-  (`rune_snap`, `rune_tree`, `rune_input`, ...) or
-  `rune inspect --socket ... snap out.png`.
+```sh
+rune dev --no-interactive -- --snap-on-patch /tmp/opencode/helilog/desktop.png --realtime
+```
+
+- dx hot-patches fn-body edits in `src/view.rs` / `src/ui/**/*.rs` in place (~1 s, no
+  rebuild) and publishes a fresh PNG + JSON tree on every patch (`rune-hot-pixels`
+  line on stdout); structural edits auto rebuild+relaunch and republish.
+- Add `--hot-control <json>` to drive the app headlessly (tap/scroll/pause/step);
+  outside the loop, a raw `helilog-desktop --snap out.png --realtime` one-shot works.
+- Falls back to watch-and-restart when dx 0.7.10 is missing.
 - **Web UI for comparison:** `pnpm dev` in `apps/frontend`, screenshot via the in-app
   browser.
 
-Details and caveats (dx relaunch fallback, `--snap-on-patch` gaps): `desktop/README.md`.
+**Always verify UI work visually.** After any UI change, capture the rendered result and
+look at it before considering the task done — the Rune app via `--snap-on-patch`, the
+web UI via the in-app browser. Never assume code that compiles renders correctly.
+
+Details (hot-patch vs restart, dx fallback, arg forwarding, hot-control):
+`desktop/README.md`.
 
 ## OpenSpec
 

@@ -12,6 +12,7 @@ use crate::state::{DashboardData, DashboardLoad, Route, State};
 use crate::ui::button::{Variant, button};
 use crate::ui::card;
 use crate::ui::flight_table::flight_table;
+use crate::ui::import::import_screen;
 use crate::ui::nav::top_nav;
 use crate::ui::palette;
 use crate::ui::theme::{self, Palette, H1, PARAGRAPH};
@@ -54,6 +55,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn screen(s: &State, p: &Palette) -> El {
     match s.route {
         Route::Dashboard => dashboard(s, p),
+        Route::Import => import_screen(s, p),
         _ => placeholder(s, p),
     }
 }
@@ -71,7 +73,8 @@ fn dashboard(s: &State, p: &Palette) -> El {
         .child(text("Dashboard").font(H1).color(p.foreground))
         .child(
             button(p, "Log flight", Variant::Primary)
-                .on_press(|s: &mut State| s.route = Route::Import),
+                .key("log-flight")
+                .on_press(|s: &mut State| s.open_import()),
         );
 
     let body: El = match &s.dashboard {

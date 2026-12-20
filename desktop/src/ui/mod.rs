@@ -4,6 +4,7 @@
 pub mod button;
 pub mod card;
 pub mod flight_table;
+pub mod import;
 pub mod nav;
 pub mod theme;
 

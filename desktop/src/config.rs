@@ -68,3 +68,9 @@ fn config_dir() -> PathBuf {
 fn default_db_path() -> PathBuf {
     config_dir().join("helilog.db")
 }
+
+/// `<config dir>/imports` — where each import's raw files are saved
+/// (`<id>_<format>/` per import; see `crate::import::service`).
+pub fn imports_dir() -> PathBuf {
+    config_dir().join("imports")
+}

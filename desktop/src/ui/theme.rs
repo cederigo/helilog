@@ -60,6 +60,10 @@ pub fn palette() -> Palette {
 
 /// `text-2xl font-black tracking-tight` — page titles.
 pub const H1: TextStyle = TextStyle::new(24.0, 900.0).tracking(-0.6);
+
+/// `text-lg font-black tracking-tight` — in-screen section headings ("Log a flight
+/// manually", "Import complete", …).
+pub const H2: TextStyle = TextStyle::new(18.0, 900.0).tracking(-0.45);
 /// `text-xl font-black tracking-widest uppercase` — the nav logo.
 pub const LOGO: TextStyle = TextStyle::new(20.0, 900.0).tracking(2.0);
 /// `text-xl font-bold` — stat-card values.
@@ -70,6 +74,8 @@ pub const PARAGRAPH: TextStyle = TextStyle::new(16.0, 400.0);
 pub const BODY: TextStyle = TextStyle::new(14.0, 400.0);
 /// `text-sm font-medium` — nav links, list-row names.
 pub const BODY_MEDIUM: TextStyle = TextStyle::new(14.0, 500.0);
+/// `text-sm font-bold` — source-card titles, alert titles.
+pub const BODY_BOLD: TextStyle = TextStyle::new(14.0, 700.0);
 /// `text-xs` regular — captions, counts, rank numbers, small links.
 pub const CAPTION: TextStyle = TextStyle::new(12.0, 400.0);
 /// `text-xs font-semibold uppercase tracking-widest` — stat labels, card titles.

@@ -22,6 +22,7 @@
 
 pub mod batteries;
 pub mod flights;
+pub mod imports;
 pub mod models;
 pub mod schema;
 pub mod stats;

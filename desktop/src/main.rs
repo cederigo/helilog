@@ -10,6 +10,7 @@ mod api;
 mod config;
 mod db;
 mod format;
+mod import;
 mod state;
 mod ui;
 mod view;
@@ -23,15 +24,29 @@ fn main() {
 
     // Apply pending db migrations once at startup (idempotent). A failure here is
     // non-fatal: the dashboard surfaces its own error when it opens the db.
-    if let Err(err) = db::open(&config.db_path) {
-        eprintln!("HeliLog: database setup failed: {err}");
+    match db::open(&config.db_path) {
+        Ok(mut conn) => {
+            // Any import still `running` belonged to a process that is now gone —
+            // mark it failed so the UI stops polling it forever (mirrors the
+            // backend's `markStaleImportsFailed`).
+            if let Err(err) = db::imports::mark_stale_running_failed(&mut conn) {
+                eprintln!("HeliLog: cannot sweep stale imports: {err}");
+            }
+        }
+        Err(err) => eprintln!("HeliLog: database setup failed: {err}"),
     }
 
     let mut spec = AppSpec::new("HeliLog", (1180.0, 760.0), || unreachable!(), view::view);
     spec.min_size = Some((900.0, 600.0));
-    // Wire the latest-wins background request slot: `setup` attaches the waker,
-    // `poll` drains finished answers each frame.
-    spec.setup = Some(|s: &mut State, waker| s.latest.set_waker(waker));
+    // Wire the latest-wins background request slots: `setup` attaches the waker to
+    // every slot (each one needs its own), `poll` drains finished answers each frame.
+    spec.setup = Some(|s: &mut State, waker| {
+        s.latest.set_waker(waker.clone());
+        s.dashboard_latest.set_waker(waker.clone());
+        s.import_action.set_waker(waker.clone());
+        s.import_poll.set_waker(waker.clone());
+        s.import_history_latest.set_waker(waker.clone());
+    });
     spec.poll = Some(|s: &mut State, _, tx: &mut Tx| state::poll(s, tx));
 
     // Native desktop feel: wheel notches and trackpad gestures scroll immediately and clamp

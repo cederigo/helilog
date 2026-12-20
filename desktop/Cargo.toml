@@ -8,7 +8,9 @@ hot = ["rune/hot"]
 
 [dependencies]
 # Pinned to a known-good `dev` revision; update together with `.rune-pin.json`.
-rune = { git = "https://github.com/anomalyco/rune", rev = "17be09df2af486676d14bf7e121fe639dd05652b" }
+# `native-file-dialog`: the import screens' "Choose files"/"Choose folder" buttons need it —
+# without it every dialog request fails immediately (XDG portal FileChooser on Linux).
+rune = { git = "https://github.com/anomalyco/rune", rev = "17be09df2af486676d14bf7e121fe639dd05652b", features = ["native-file-dialog"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "http2", "multipart"] }
 # Local-time rendering of backend ISO timestamps; `clock` gives `Local` without OpenSSL/time 0.3.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -18,7 +20,7 @@ toml = "0.8"
 # Local SQLite ownership: the desktop app reads its own db file instead of the
 # backend HTTP API. The `sqlite` feature compiles the bundled libsqlite3 (no system
 # sqlite needed); `chrono` maps DATETIME columns to `NaiveDateTime`.
-diesel = { version = "2.4", default-features = false, features = ["sqlite", "chrono"] }
+diesel = { version = "2.4", default-features = false, features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35"] }
 diesel_migrations = { version = "2.4", features = ["sqlite"] }
 
 [profile.rune-hot]

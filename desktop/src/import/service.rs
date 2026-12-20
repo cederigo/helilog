@@ -1,0 +1,298 @@
+//! Orchestration for the import screens — Rust port of the service layer in
+//! `apps/backend/src/import/import.service.ts` (`create`/`list`/`getById`/
+//! `delete`/`reimport` + `markStaleImportsFailed`, the latter living in
+//! [`crate::db::imports`]).
+//!
+//! Everything here is a blocking call meant to run on the background worker pool
+//! (the UI polls the `import` row for progress while it runs). The row lifecycle
+//! mirrors the backend exactly:
+//!
+//! - **create**: insert a `running` row → save the raw files under
+//!   `<config dir>/imports/<id>_<format>/` → record the directory → run
+//!   parse → persist → `complete`/`error`.
+//! - **reimport**: delete the linked entities (telemetry → flights → batteries →
+//!   models, in one transaction) → reset the row → re-run the pipeline on the
+//!   saved raw files.
+//! - **delete**: remove the row (the migration's `ON DELETE CASCADE` foreign keys
+//!   take the flights → telemetry, models and batteries with it) and best-effort
+//!   remove the raw-files directory.
+//!
+//! Manual entry is the odd one out: it writes the flight directly (resolve-or-create
+//! the model by normalized name, no import row), mirroring the web's
+//! `POST /api/flights` from `ManualFlightForm.tsx`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use diesel::prelude::*;
+use diesel::sqlite::SqliteConnection;
+
+use super::edgetx::parse_edgetx_dir;
+use super::persist::{self, persist_parsed_import};
+use super::progress::ProgressReporter;
+use super::types::{local_naive_to_utc, ParsedImport};
+use super::vbar;
+use super::ImportError;
+use crate::config::{self, Config};
+use crate::db::{self, schema::{battery, flight, flight_telemetry_point, model}, DbError};
+
+/// The parser key for EdgeTX imports (the backend's `parsers` map key).
+pub const FORMAT_EDGETX: &str = "edgetx";
+
+/// The parser key for VBar Cloud imports — stubbed, see [`super::vbar`].
+pub const FORMAT_VBAR: &str = "vbar_v2";
+
+/// `<config dir>/imports/<id>_<format>/` — where an import's raw files live
+/// (the backend's `data/imports/<id>_<format>`).
+fn import_dir(import_id: i64, format: &str) -> PathBuf {
+    config::imports_dir().join(format!("{import_id}_{format}"))
+}
+
+/// Copy every dropped file into `dir`, keyed by its file name (the name carries
+/// the model + timestamp the parser needs; path components are stripped by the
+/// caller). Raw bytes, like the backend's `writeFileSync(path, buffer)`.
+fn save_files(dir: &Path, files: &[PathBuf]) -> Result<(), ImportError> {
+    fs::create_dir_all(dir)?;
+    for file in files {
+        let Some(name) = file.file_name() else {
+            return Err(ImportError::Pipeline(format!(
+                "file has no name: {}",
+                file.display()
+            )));
+        };
+        fs::write(dir.join(name), fs::read(file)?)?;
+    }
+    Ok(())
+}
+
+/// Record the import as failed on a *fresh* connection (used when the pipeline's
+/// own connection is the problem). Best effort: a second failure here only logs.
+fn fail_row(db_path: &Path, import_id: i64, err: &ImportError) {
+    if let Err(write_err) = db::connect(db_path)
+        .and_then(|mut conn| db::imports::fail(&mut conn, import_id, &err.to_string()))
+    {
+        eprintln!("HeliLog: cannot record the import failure: {write_err}");
+    }
+}
+
+/// Parse + persist for one format, finishing or failing the row through `reporter`.
+fn parse_and_persist(
+    reporter: &mut ProgressReporter,
+    format: &str,
+    dir: &Path,
+) -> Result<(), ImportError> {
+    let parsed: ParsedImport = match format {
+        FORMAT_EDGETX => parse_edgetx_dir(dir, Some(reporter))?,
+        FORMAT_VBAR => return Err(vbar::not_implemented()),
+        other => {
+            return Err(ImportError::Pipeline(format!(
+                "Unknown import format: {other}. Available: {FORMAT_EDGETX}, {FORMAT_VBAR}"
+            )))
+        }
+    };
+    persist_parsed_import(reporter, reporter.import_id(), &parsed)?;
+    Ok(())
+}
+
+/// Run parse → persist on a fresh connection (owned by the reporter for the whole
+/// run) and finish or fail the row. Shared by create and reimport.
+fn run_pipeline(config: &Config, import_id: i64, format: &str, dir: &Path) -> Result<(), ImportError> {
+    let conn = db::connect(&config.db_path)?;
+    let mut reporter = ProgressReporter::new(conn, import_id);
+    match parse_and_persist(&mut reporter, format, dir) {
+        Ok(()) => reporter.finish().map_err(ImportError::Db),
+        Err(err) => {
+            eprintln!("HeliLog: import {import_id} failed: {err}");
+            // Mark the row failed on the pipeline's connection; if that itself
+            // fails (the connection may be the problem), fall back to a fresh one.
+            if reporter.fail(&err.to_string()).is_err() {
+                fail_row(&config.db_path, import_id, &err);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Phase 1 of an EdgeTX import: create the `running` row, copy the dropped files
+/// into `<config dir>/imports/<id>_edgetx/` and record the directory. Returns the
+/// new import id — the UI tracks it (and polls the row) from here on, while
+/// [`run_edge_tx_pipeline`] runs the slow part in the background.
+pub fn start_edge_tx_import(config: &Config, files: &[PathBuf]) -> Result<i64, ImportError> {
+    if files.is_empty() {
+        return Err(ImportError::Pipeline("No files to import".to_owned()));
+    }
+    let mut conn = db::connect(&config.db_path)?;
+    let import_id = db::imports::create(&mut conn, FORMAT_EDGETX, None)?;
+
+    let dir = import_dir(import_id, FORMAT_EDGETX);
+    let setup: Result<(), ImportError> = (|| {
+        save_files(&dir, files)?;
+        let dir_str = dir.to_str().ok_or_else(|| {
+            ImportError::Pipeline(format!(
+                "import directory is not valid UTF-8: {}",
+                dir.display()
+            ))
+        })?;
+        db::imports::set_raw_data_path(&mut conn, import_id, dir_str).map_err(ImportError::Db)
+    })();
+    if let Err(err) = setup {
+        eprintln!("HeliLog: import {import_id} failed: {err}");
+        fail_row(&config.db_path, import_id, &err);
+        return Err(err);
+    }
+    Ok(import_id)
+}
+
+/// Phase 2 of an EdgeTX import: parse → persist the files [`start_edge_tx_import`]
+/// saved, finishing or failing the row (the UI polls it for progress). Opens its
+/// own connection and hands it to the reporter, so parse and persist share one
+/// writer for the whole run and progress writes never fight over the write lock.
+pub fn run_edge_tx_pipeline(config: &Config, import_id: i64) -> Result<(), ImportError> {
+    let mut conn = db::connect(&config.db_path)?;
+    let record = db::imports::find(&mut conn, import_id)?
+        .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
+    let format = record.format.clone();
+    let dir = PathBuf::from(&record.raw_data_path);
+    drop(conn);
+    run_pipeline(config, import_id, &format, &dir)
+}
+
+/// Re-run a previous import: delete its linked entities, reset the row, and run
+/// the pipeline again on the saved raw files (the row keeps its `raw_data_path`).
+pub fn reimport(config: &Config, import_id: i64) -> Result<(), ImportError> {
+    let mut conn = db::connect(&config.db_path)?;
+    let record = db::imports::find(&mut conn, import_id)?
+        .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
+    let format = record.format.clone();
+    let raw_data_path = PathBuf::from(&record.raw_data_path);
+
+    delete_linked_entities(&mut conn, import_id)?;
+    db::imports::reset_for_reimport(&mut conn, import_id)?;
+    drop(conn);
+
+    run_pipeline(config, import_id, &format, &raw_data_path)
+}
+
+/// Delete an import: the row (cascading to its flights → telemetry, models and
+/// batteries via the migration's foreign keys) and, best effort, the raw-files
+/// directory. Mirrors the backend's `delete`.
+pub fn delete_import(config: &Config, import_id: i64) -> Result<(), ImportError> {
+    let mut conn = db::connect(&config.db_path)?;
+    let record = db::imports::find(&mut conn, import_id)?
+        .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
+    db::imports::delete(&mut conn, import_id)?;
+    drop(conn);
+
+    if !record.raw_data_path.is_empty() {
+        // Best effort like the backend's `rmSync(…, { force: true })`: a missing
+        // directory is fine, a leftover one is cosmetic — the row is already gone.
+        match fs::remove_dir_all(&record.raw_data_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                eprintln!(
+                    "HeliLog: cannot remove raw import files {}: {err}",
+                    record.raw_data_path
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete everything an import created, in the backend's order (flights before
+/// batteries so this import's own flights never block the battery delete; a
+/// battery still referenced by another import's flight keeps that flight via the
+/// `SET NULL` foreign key). One transaction, like the backend's `$transaction`.
+fn delete_linked_entities(conn: &mut SqliteConnection, import_id: i64) -> Result<(), ImportError> {
+    conn.transaction(|conn| -> Result<(), DbError> {
+        let imported_flight_ids = flight::table
+            .filter(flight::import_id.eq(import_id))
+            .select(flight::id);
+        diesel::delete(
+            flight_telemetry_point::table
+                .filter(flight_telemetry_point::flight_id.eq_any(imported_flight_ids)),
+        )
+        .execute(conn)?;
+        diesel::delete(flight::table.filter(flight::import_id.eq(import_id))).execute(conn)?;
+        diesel::delete(battery::table.filter(battery::import_id.eq(import_id))).execute(conn)?;
+        diesel::delete(model::table.filter(model::import_id.eq(import_id))).execute(conn)?;
+        Ok(())
+    })
+    .map_err(ImportError::Db)?;
+    Ok(())
+}
+
+/// Parse the manual form's date field: `YYYY-MM-DD` (local midnight, like the web's
+/// `new Date(dateInput)`) or `YYYY-MM-DD HH:MM(:SS)`; radio-local wall time → the
+/// db's UTC-naive storage (like the EdgeTX parser's timestamps). `None` when the
+/// text does not validate.
+pub fn parse_manual_date(input: &str) -> Option<NaiveDateTime> {
+    let input = input.trim();
+    let (date_part, time_part) = match input.split_once([' ', 'T']) {
+        Some((date, time)) => (date, Some(time)),
+        None => (input, None),
+    };
+    let date = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+    let time = match time_part {
+        Some(time) => NaiveTime::parse_from_str(time, "%H:%M:%S")
+            .or_else(|_| NaiveTime::parse_from_str(time, "%H:%M"))
+            .ok()?,
+        None => NaiveTime::MIN,
+    };
+    Some(local_naive_to_utc(date.and_time(time)))
+}
+
+/// Log one flight by hand (the manual-entry form): resolve-or-create the model by
+/// normalized name and insert the flight — no import row, mirroring the web's
+/// `POST /api/flights` (`ManualFlightForm.tsx`'s `resolveModelId` + create).
+pub fn create_manual_flight(
+    db_path: &Path,
+    model_name: &str,
+    date: NaiveDateTime,
+    duration_seconds: i64,
+) -> Result<(), ImportError> {
+    let name = model_name.trim();
+    if name.is_empty() {
+        return Err(ImportError::Pipeline("Model name is required".to_owned()));
+    }
+    if duration_seconds <= 0 {
+        return Err(ImportError::Pipeline("Duration must be positive".to_owned()));
+    }
+
+    let mut conn = db::connect(db_path)?;
+    let key = persist::normalize_model_name(name);
+    let existing: Vec<(i64, String)> = model::table
+        .select((model::id, model::name))
+        .load::<(i64, String)>(&mut conn)?;
+    let model_id = match existing
+        .iter()
+        .find(|(_, existing_name)| persist::normalize_model_name(existing_name) == key)
+    {
+        Some((id, _)) => *id,
+        None => {
+            let now = Utc::now().naive_utc();
+            diesel::insert_into(model::table)
+                .values((
+                    model::name.eq(name),
+                    model::created_at.eq(now),
+                    model::updated_at.eq(now),
+                ))
+                .returning(model::id)
+                .get_result::<i64>(&mut conn)?
+        }
+    };
+
+    let now = Utc::now().naive_utc();
+    diesel::insert_into(flight::table)
+        .values((
+            flight::model_id.eq(model_id),
+            flight::date.eq(date),
+            flight::duration.eq(duration_seconds),
+            flight::created_at.eq(now),
+            flight::updated_at.eq(now),
+        ))
+        .execute(&mut conn)?;
+    Ok(())
+}
