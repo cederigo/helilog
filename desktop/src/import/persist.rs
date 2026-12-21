@@ -46,9 +46,14 @@ pub fn persist_parsed_import(
     parsed: &ParsedImport,
 ) -> Result<PersistSummary, ImportError> {
     // Models + batteries first: few rows, kept atomic in a short transaction.
+    // Use `BEGIN IMMEDIATE` so SQLite acquires the write lock (honoring
+    // `busy_timeout`) before `resolve_models` reads; a deferred transaction
+    // that reads first and upgrades to a write fails immediately with
+    // `SQLITE_BUSY` if another connection writes in between (e.g. a concurrent
+    // pipeline flushing progress or finishing).
     let (model_id_map, battery_id_map, mut summary) = reporter
         .conn()
-        .transaction(|conn| -> Result<_, DbError> {
+        .immediate_transaction(|conn| -> Result<_, DbError> {
             let (models_created, model_id_map) = resolve_models(conn, import_id, parsed)?;
             let (batteries_created, battery_id_map) = resolve_batteries(conn, import_id, parsed)?;
             Ok((

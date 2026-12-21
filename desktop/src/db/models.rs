@@ -104,7 +104,7 @@ pub fn rename(conn: &mut SqliteConnection, id: i64, new_name: &str) -> Result<Mo
         ));
     }
 
-    conn.transaction::<Model, DbError, _>(|tx| {
+    conn.immediate_transaction::<Model, DbError, _>(|tx| {
         let Some(current) = find_by_id(tx, id)? else {
             return Err(DbError(format!("Model {id} not found")));
         };

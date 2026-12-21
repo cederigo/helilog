@@ -370,7 +370,7 @@ fn delete_linked_entities_tx(conn: &mut SqliteConnection, import_id: i64) -> Res
 /// Delete everything an import created that is not referenced elsewhere (used
 /// before re-running the pipeline on re-import). Runs in one transaction.
 pub fn delete_linked_entities(conn: &mut SqliteConnection, import_id: i64) -> Result<(), DbError> {
-    conn.transaction(|conn| delete_linked_entities_tx(conn, import_id))
+    conn.immediate_transaction(|conn| delete_linked_entities_tx(conn, import_id))
 }
 
 /// Delete the import row along with its flights (→ telemetry points) and any
@@ -381,7 +381,7 @@ pub fn delete_linked_entities(conn: &mut SqliteConnection, import_id: i64) -> Re
 /// removed, so `ON DELETE CASCADE` never wipes shared entities or other
 /// imports' flights.
 pub fn delete(conn: &mut SqliteConnection, id: i64) -> Result<(), DbError> {
-    conn.transaction(|conn| -> Result<(), DbError> {
+    conn.immediate_transaction(|conn| -> Result<(), DbError> {
         delete_linked_entities_tx(conn, id)?;
         diesel::sql_query(
             "UPDATE battery \

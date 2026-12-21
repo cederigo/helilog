@@ -651,7 +651,7 @@ pub fn merge_flights(conn: &mut SqliteConnection, ids: &[i64]) -> Result<i64, Db
     let had_max_rpm = rows.iter().any(|r| r.max_rpm.is_some());
     let had_charge_used = rows.iter().any(|r| r.charge_used.is_some());
 
-    conn.transaction::<_, DbError, _>(|tx| {
+    conn.immediate_transaction::<_, DbError, _>(|tx| {
         diesel::update(
             flight_telemetry_point::table.filter(flight_telemetry_point::flight_id.eq_any(&loser_ids)),
         )
