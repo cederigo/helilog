@@ -16,7 +16,7 @@ Single source of truth for coding agents working in this repository.
 
 ```text
 desktop/           # Primary app: Rune UI + Diesel SQLite + local import pipelines
-  src/lib.rs       # Shared library crate (used by helilog-desktop and xtask)
+  src/lib.rs       # Shared library crate (used by helilog and xtask)
   src/main.rs      # Binary entry point (loads config, migrates db, sweeps stale imports)
   src/bin/xtask.rs # Dev tasks: `schema [--check]`, `seed <data_dir> [--force]`
   src/db/          # Diesel migrations, generated schema.rs, domain query modules
@@ -43,7 +43,7 @@ Run from `desktop/`:
 
 ## Data Isolation (Mandatory for Agents)
 
-**Never** run `helilog-desktop`, `rune dev`, or `xtask seed` against the user's real OS config
+**Never** run `helilog`, `rune dev`, or `xtask seed` against the user's real OS config
 directory (`~/.config/HeliLog/` or `%APPDATA%\HeliLog\`). Startup runs migrations and sweeps
 `running` imports to `stopped`.
 

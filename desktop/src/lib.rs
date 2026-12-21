@@ -4,7 +4,7 @@
 //! its local SQLite database (`<data_dir>/helilog.db`, migrations run at startup)
 //! and raw import files (`<data_dir>/imports/`).
 //!
-//! Exposed as a library crate so binaries (`helilog-desktop`, `xtask`) share the
+//! Exposed as a library crate so binaries (`helilog`, `xtask`) share the
 //! database layer, connection pragmas, and configuration resolution.
 
 pub mod config;

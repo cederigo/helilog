@@ -182,7 +182,7 @@ rune check --pins-only
 Trigger the **Windows Standalone EXE** workflow (`.github/workflows/windows-exe.yml`) from the
 GitHub **Actions** tab — or via `gh workflow run windows-exe.yml` — or push a `v*` tag. It builds
 `x86_64-pc-windows-msvc` natively on `windows-latest` with SQLite statically bundled and uploads
-`HeliLog.exe` as the `HeliLog-windows-x86_64` artifact.
+`helilog.exe` as the `helilog-windows-x86_64` artifact.
 
 ### Full bundle natively on Windows
 

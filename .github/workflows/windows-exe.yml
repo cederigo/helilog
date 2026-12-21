@@ -32,18 +32,12 @@ jobs:
         run: cargo test
 
       - name: Build release binary
-        run: cargo build --release --bin helilog-desktop
+        run: cargo build --release --bin helilog
 
-      - name: Stage standalone executable
-        working-directory: .
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item desktop/target/release/helilog-desktop.exe dist/HeliLog.exe
-
-      - name: Upload HeliLog.exe artifact
+      - name: Upload helilog.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HeliLog-windows-x86_64
-          path: dist/HeliLog.exe
+          name: helilog-windows-x86_64
+          path: desktop/target/release/helilog.exe
           if-no-files-found: error
           retention-days: 30
