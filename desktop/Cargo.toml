@@ -31,6 +31,8 @@ toml = "0.8"
 # columns to `NaiveDateTime`.
 diesel = { version = "2.4", default-features = false, features = ["sqlite", "chrono", "returning_clauses_for_sqlite_3_35"] }
 diesel_migrations = { version = "2.4", features = ["sqlite"] }
+# Cross-platform removable storage volume enumeration (Linux/macOS/Windows, safe Rust).
+sysinfo = { version = "0.40", default-features = false, features = ["disk"] }
 libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 
 [profile.rune-hot]

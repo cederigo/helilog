@@ -47,6 +47,7 @@ fn main() {
         s.import_delete.set_waker(waker.clone());
         s.import_history_latest.set_waker(waker.clone());
         s.set_waker(waker);
+        s.start_device_watcher();
     });
     spec.poll = Some(|s: &mut State, _, tx: &mut Tx| state::poll(s, tx));
 

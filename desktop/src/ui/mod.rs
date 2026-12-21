@@ -11,6 +11,7 @@ pub mod import;
 pub mod input;
 pub mod model_detail;
 pub mod nav;
+pub mod notifications;
 pub mod table;
 pub mod telemetry_chart;
 pub mod theme;

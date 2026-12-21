@@ -41,7 +41,7 @@
 //!   landings (and a double confirm can't supersede itself).
 //! - [`State::import_history_latest`] — the history list.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,9 +52,15 @@ use rune::{Latest, TextEdit, Tx, Waker};
 use crate::config::Config;
 use crate::db::{self, flights, models, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
+use crate::device::watcher::{self, DeviceWatcherHandle};
+use crate::device::{DetectedEdgeTxDevice, DeviceEvent};
 use crate::import::progress::{ImportProgressEvent, ProgressSink};
 use crate::import::service;
 use crate::import::vbar::VbarCredentials;
+use crate::notifications::{
+    ActiveImport, BannerAction, BannerActionStyle, BannerTone, NotificationAction,
+    NotificationBanner, NotificationStore, ProjectionInput, project_banners,
+};
 
 /// Top-level screens of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -477,6 +483,22 @@ pub struct State {
     pub import_delete: Latest<(i64, Result<(), String>)>,
     /// Dedicated slot for the history list.
     pub import_history_latest: Latest<Result<Vec<ImportRecord>, String>>,
+
+    // -- Top-of-app notifications & USB device detection ---------------------
+    /// Live summary of running import pipelines keyed by import id, tracked
+    /// independently of `import_history` so the top banner works from any screen.
+    active_imports: BTreeMap<i64, ActiveImport>,
+    /// Currently mounted EdgeTX storage devices containing importable logs.
+    detected_devices: BTreeMap<String, DetectedEdgeTxDevice>,
+    /// Device IDs dismissed by the user for the current mount session (cleared
+    /// when the device disconnects so reconnecting prompts again).
+    dismissed_devices: HashSet<String>,
+    /// Discrete notification store (completions, failures, alerts).
+    notifications: NotificationStore,
+    /// Connect/disconnect events pushed by the background device watcher thread.
+    device_event_queue: Arc<Mutex<Vec<DeviceEvent>>>,
+    /// RAII handle keeping the background device watcher alive for the app's life.
+    device_watcher: Option<DeviceWatcherHandle>,
 }
 
 impl State {
@@ -544,6 +566,12 @@ impl State {
             import_action: Latest::default(),
             import_delete: Latest::default(),
             import_history_latest: Latest::default(),
+            active_imports: BTreeMap::new(),
+            detected_devices: BTreeMap::new(),
+            dismissed_devices: HashSet::new(),
+            notifications: NotificationStore::default(),
+            device_event_queue: Arc::new(Mutex::new(Vec::new())),
+            device_watcher: None,
         }
     }
 
@@ -551,6 +579,78 @@ impl State {
     /// pipeline's progress sink, so a pushed snapshot wakes [`poll`] immediately.
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
+    }
+
+    /// Start the background EdgeTX removable-storage watcher once `waker` is set.
+    pub fn start_device_watcher(&mut self) {
+        if self.device_watcher.is_none() {
+            self.device_watcher =
+                watcher::start_watcher(self.device_event_queue.clone(), self.waker.clone());
+        }
+    }
+
+    /// Project active top-of-app notification banners (errors, EdgeTX device
+    /// prompts, running imports, and discrete alerts) for [`crate::ui::notifications`].
+    pub fn active_banners(&self) -> Vec<NotificationBanner> {
+        let visible_devices: Vec<&DetectedEdgeTxDevice> = self
+            .detected_devices
+            .values()
+            .filter(|dev| !self.dismissed_devices.contains(&dev.id))
+            .collect();
+        project_banners(ProjectionInput {
+            active_imports: &self.active_imports,
+            edgetx_copying: self.edgetx_saving,
+            detected_devices: &visible_devices,
+            store: &self.notifications,
+            on_import_chooser: self.is_on_import_chooser(),
+            import_start_busy: self.import_action_busy(),
+        })
+    }
+
+    /// Dispatch a button or dismiss action triggered from a top notification banner.
+    pub fn handle_notification_action(&mut self, action: NotificationAction) {
+        match action {
+            NotificationAction::OpenImports => self.open_import(),
+            NotificationAction::StopImport(id) => self.stop_import(id),
+            NotificationAction::ImportFromDevice { device_id } => {
+                if self.import_action_busy() {
+                    return;
+                }
+                let Some(files) = self
+                    .detected_devices
+                    .get(&device_id)
+                    .map(|dev| dev.log_files.clone())
+                else {
+                    return;
+                };
+                self.dismissed_devices.insert(device_id);
+                self.start_edgetx_from_paths(files);
+            }
+            NotificationAction::ReviewDeviceFiles { device_id } => {
+                let Some(files) = self
+                    .detected_devices
+                    .get(&device_id)
+                    .map(|dev| dev.log_files.clone())
+                else {
+                    return;
+                };
+                self.dismissed_devices.insert(device_id);
+                self.route = Route::Import;
+                self.go_step(ImportStep::EdgeTx);
+                self.edgetx_files.clear();
+                self.add_edgetx_paths(&files);
+            }
+            NotificationAction::DismissDevice { device_id } => {
+                self.dismissed_devices.insert(device_id);
+            }
+            NotificationAction::DismissNotification(id) => {
+                self.notifications.dismiss(id);
+            }
+        }
+    }
+
+    fn is_on_import_chooser(&self) -> bool {
+        self.route == Route::Import && self.import_step == ImportStep::Chooser
     }
 
     /// Start the dashboard fetch unless it already ran or is running.
@@ -1144,6 +1244,7 @@ impl State {
     pub fn open_import(&mut self) {
         self.route = Route::Import;
         self.go_step(ImportStep::Chooser);
+        self.notifications.clear_by_prefix("import-");
         self.refresh_history();
     }
 
@@ -1216,11 +1317,17 @@ impl State {
     /// history table shows the row's progress live alongside any other running
     /// imports.
     pub fn submit_edgetx(&mut self) {
-        if self.import_action_busy() || self.edgetx_files.is_empty() {
+        let files = self.edgetx_files.clone();
+        self.start_edgetx_from_paths(files);
+    }
+
+    /// Kick off an EdgeTX import from an explicit list of CSV paths (used by both
+    /// the EdgeTX drop form and the USB storage detection banner).
+    pub fn start_edgetx_from_paths(&mut self, files: Vec<PathBuf>) {
+        if self.import_action_busy() || files.is_empty() {
             return;
         }
         let config = self.config.clone();
-        let files = self.edgetx_files.clone();
         self.import_error = None;
         self.edgetx_saving = true;
         self.import_action.request((), move |_| {
@@ -1246,7 +1353,15 @@ impl State {
         }
         let config = self.config.clone();
         self.import_error = None;
+        let format = self
+            .import_history
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.format.clone())
+            .unwrap_or_else(|| service::FORMAT_EDGETX.to_owned());
         self.mark_row_running(id);
+        self.active_imports
+            .insert(id, ActiveImport::new(id, format));
         let (run_id, cancel) = self.start_cancel_token(id);
         let sink = ProgressSink::new(self.progress_queue.clone(), self.waker.clone());
         self.spawn_pipeline(run_id, PipelineActionKind::Reimport(id), move || {
@@ -1267,6 +1382,7 @@ impl State {
             cancel.store(true, Ordering::Relaxed);
             *run_id
         });
+        self.active_imports.remove(&id);
         self.mark_row_stopped(id);
         self.drop_queued_events(id);
         let db_path = self.config.db_path.clone();
@@ -1381,6 +1497,8 @@ impl State {
             self.clear_vbar_form();
             self.go_step(ImportStep::Chooser);
             self.mark_row_running(import_id);
+            self.active_imports
+                .insert(import_id, ActiveImport::new(import_id, service::FORMAT_VBAR));
             let (run_id, cancel) = self.start_cancel_token(import_id);
             let sink = ProgressSink::new(self.progress_queue.clone(), self.waker.clone());
             self.vbar_run_creds = None;
@@ -1563,6 +1681,13 @@ impl State {
                     }
                     Err(err) => {
                         // No row was created; phase 2 must not run.
+                        if self.route != Route::Import {
+                            self.push_import_error_notification(
+                                None,
+                                "EdgeTX import failed to start",
+                                err.clone(),
+                            );
+                        }
                         self.import_error = Some(err);
                     }
                 }
@@ -1618,7 +1743,16 @@ impl State {
             }
             // The `stopped` write failed — the row is still running, so
             // keep it stoppable and surface the error.
-            Err(err) => self.import_error = Some(err),
+            Err(err) => {
+                if self.route != Route::Import {
+                    self.push_import_error_notification(
+                        Some(format!("import-stop-err-{import_id}")),
+                        "Could not stop import",
+                        err.clone(),
+                    );
+                }
+                self.import_error = Some(err);
+            }
         }
         true
     }
@@ -1648,6 +1782,13 @@ impl State {
     /// and the completion event flips the row out of `running`. Multiple imports
     /// may run concurrently (download/parse in parallel, DB persist serialized).
     fn start_pipeline(&mut self, import_id: i64, creds: Option<VbarCredentials>) {
+        let format = if creds.is_some() {
+            service::FORMAT_VBAR
+        } else {
+            service::FORMAT_EDGETX
+        };
+        self.active_imports
+            .insert(import_id, ActiveImport::new(import_id, format));
         let (run_id, cancel) = self.start_cancel_token(import_id);
         let sink = ProgressSink::new(self.progress_queue.clone(), self.waker.clone());
         let config = self.config.clone();
@@ -1670,8 +1811,9 @@ impl State {
     }
 
     /// Drop `import_id`'s cancel token only if it still belongs to `run_id`
-    /// (or unconditionally when `run_id` is `None`).
-    fn clear_cancel_if_matching(&mut self, import_id: i64, run_id: Option<u64>) {
+    /// (or unconditionally when `run_id` is `None`). Returns whether an active
+    /// token was matched and removed.
+    fn clear_cancel_if_matching(&mut self, import_id: i64, run_id: Option<u64>) -> bool {
         let matches = match (self.running_cancels.get(&import_id), run_id) {
             (Some((active_id, _)), Some(target_id)) => *active_id == target_id,
             (Some(_), None) => true,
@@ -1680,18 +1822,105 @@ impl State {
         if matches {
             self.running_cancels.remove(&import_id);
         }
+        matches
     }
 
-    /// Apply a pipeline/re-import landing: clear this run's cancel token, then
-    /// refresh history and dashboard so both reflect the final state.
+    /// Apply a pipeline/re-import landing: clear this run's cancel token, update
+    /// top-of-app notifications when off the Import chooser, then refresh
+    /// history and dashboard so both reflect the final state.
     fn pipeline_done(&mut self, import_id: i64, run_id: u64, result: Result<i64, String>) {
-        self.clear_cancel_if_matching(import_id, Some(run_id));
-        if let Err(err) = result {
-            self.import_error = Some(err);
+        let cleared = self.clear_cancel_if_matching(import_id, Some(run_id));
+        let finished_active = if cleared {
+            self.active_imports.remove(&import_id)
+        } else {
+            None
+        };
+
+        match result {
+            Ok(_) => {
+                if let Some(active) = finished_active
+                    && !self.is_on_import_chooser()
+                {
+                    self.notifications.push(
+                        Some(format!("import-done-{import_id}")),
+                        BannerTone::Success,
+                        "COMPLETE",
+                        format!("{} import complete", active.format_label()),
+                        Some("Flights and dashboard stats have been updated.".to_owned()),
+                        vec![BannerAction::new(
+                            "View",
+                            BannerActionStyle::Secondary,
+                            NotificationAction::OpenImports,
+                        )],
+                    );
+                }
+            }
+            Err(err) => {
+                if !self.is_on_import_chooser() {
+                    let title = finished_active
+                        .as_ref()
+                        .map(|a| format!("{} import failed", a.format_label()))
+                        .unwrap_or_else(|| "Import failed".to_owned());
+                    self.push_import_error_notification(
+                        Some(format!("import-err-{import_id}")),
+                        &title,
+                        err.clone(),
+                    );
+                }
+                self.import_error = Some(err);
+            }
         }
         self.refresh_history();
         self.refresh_dashboard();
         self.refresh_flights_list_if_loaded();
+    }
+
+    fn push_import_error_notification(
+        &mut self,
+        dedup_key: Option<String>,
+        title: &str,
+        detail: String,
+    ) {
+        self.notifications.push(
+            dedup_key,
+            BannerTone::Error,
+            "ERROR",
+            title,
+            Some(detail),
+            vec![BannerAction::new(
+                "View imports",
+                BannerActionStyle::Secondary,
+                NotificationAction::OpenImports,
+            )],
+        );
+    }
+
+    fn drain_device_events(&mut self) -> bool {
+        let events = {
+            let mut queue = self
+                .device_event_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.is_empty() {
+                return false;
+            }
+            std::mem::take(&mut *queue)
+        };
+        let mut changed = false;
+        for event in events {
+            match event {
+                DeviceEvent::Connected(device) => {
+                    self.dismissed_devices.remove(&device.id);
+                    self.detected_devices.insert(device.id.clone(), device);
+                    changed = true;
+                }
+                DeviceEvent::Disconnected { device_id } => {
+                    self.dismissed_devices.remove(&device_id);
+                    changed |= self.detected_devices.remove(&device_id).is_some();
+                }
+            }
+        }
+        changed
     }
 
     fn drain_pipeline_completions(&mut self) -> bool {
@@ -1766,6 +1995,12 @@ impl State {
         };
         let mut changed = false;
         for event in events {
+            if let Some(active) = self.active_imports.get_mut(&event.import_id) {
+                active.message = event.message.clone();
+                active.processed = event.processed;
+                active.total = event.total;
+                changed = true;
+            }
             let Some(record) = self
                 .import_history
                 .iter_mut()
@@ -1831,6 +2066,7 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     // are pushed *after* the matching db write, so a queued event is always at
     // least as fresh as what the fetch could have read).
     changed |= state.apply_progress_events();
+    changed |= state.drain_device_events();
     changed
 }
 
@@ -2384,5 +2620,125 @@ mod tests {
         // Landing for the active date 2025-08-12 updates the table.
         assert!(s.apply_day_flights((d2025, Ok(vec![]))));
         assert!(matches!(s.dashboard_day_flights, DayFlightsLoad::Ready(d, _) if d == d2025));
+    }
+
+    #[test]
+    fn running_import_banner_updates_live_without_history_and_notifies_on_complete() {
+        use super::{BannerTone, NotificationAction, Route};
+
+        let (_db, mut s) = state_on("banner-running-import");
+        s.route = Route::Dashboard;
+
+        // Start a pipeline directly (without ever opening the Import screen).
+        s.start_pipeline(21, None);
+        assert_eq!(s.active_banners().len(), 1);
+        assert_eq!(s.active_banners()[0].tone, BannerTone::Progress);
+
+        // Progress events update the top banner even though `import_history` is empty.
+        s.progress_queue.lock().unwrap().push(ImportProgressEvent {
+            import_id: 21,
+            message: Some("Reading Oxy5…".to_owned()),
+            processed: Some(2),
+            total: Some(5),
+            warnings: None,
+        });
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+        let banners = s.active_banners();
+        assert_eq!(banners[0].detail.as_deref(), Some("Reading Oxy5…"));
+        assert_eq!(banners[0].progress, Some((2, 5)));
+
+        // Completing while on Dashboard replaces the progress banner with a Success banner.
+        let run_id = s.running_cancels.get(&21).expect("run 21").0;
+        s.pipeline_done(21, run_id, Ok(21));
+        let banners = s.active_banners();
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].tone, BannerTone::Success);
+
+        // Clicking View opens Import chooser and clears the completion alert.
+        s.handle_notification_action(NotificationAction::OpenImports);
+        assert_eq!(s.route, Route::Import);
+        assert_eq!(s.import_step, ImportStep::Chooser);
+        assert!(s.active_banners().is_empty());
+    }
+
+    #[test]
+    fn stopping_import_clears_banner_without_spurious_complete_notification() {
+        use super::Route;
+
+        let (_db, mut s) = state_on("banner-stop-import");
+        s.route = Route::Dashboard;
+        s.start_pipeline(30, None);
+        let run_id = s.running_cancels.get(&30).expect("run 30").0;
+        assert_eq!(s.active_banners().len(), 1);
+
+        s.stop_import(30);
+        assert!(s.active_banners().is_empty());
+
+        // When the cancelled thread unwinds with Ok(30), no Success banner appears.
+        s.pipeline_done(30, run_id, Ok(30));
+        assert!(s.active_banners().is_empty());
+    }
+
+    #[test]
+    fn device_connect_dismiss_disconnect_and_review_actions() {
+        use super::{BannerTone, DetectedEdgeTxDevice, DeviceEvent, NotificationAction, Route};
+        use std::path::PathBuf;
+
+        let (_db, mut s) = state_on("banner-device-lifecycle");
+        s.route = Route::Dashboard;
+
+        let device = DetectedEdgeTxDevice {
+            id: "/media/pilot/TX16S".to_owned(),
+            label: "TX16S".to_owned(),
+            mount_point: PathBuf::from("/media/pilot/TX16S"),
+            logs_dir: PathBuf::from("/media/pilot/TX16S/LOGS"),
+            sdcard_version: Some("2.10".to_owned()),
+            log_files: vec![PathBuf::from(
+                "/media/pilot/TX16S/LOGS/Logo700-2026-08-29-152349.csv",
+            )],
+        };
+
+        s.device_event_queue
+            .lock()
+            .unwrap()
+            .push(DeviceEvent::Connected(device.clone()));
+        let mut tx = Tx::default();
+        assert!(poll(&mut s, &mut tx));
+
+        let banners = s.active_banners();
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].tone, BannerTone::Action);
+        assert!(banners[0].title.contains("TX16S"));
+
+        // Dismiss hides the banner until unplugged and reconnected.
+        s.handle_notification_action(NotificationAction::DismissDevice {
+            device_id: device.id.clone(),
+        });
+        assert!(s.active_banners().is_empty());
+
+        // Disconnect + reconnect prompts again.
+        s.device_event_queue
+            .lock()
+            .unwrap()
+            .push(DeviceEvent::Disconnected {
+                device_id: device.id.clone(),
+            });
+        s.device_event_queue
+            .lock()
+            .unwrap()
+            .push(DeviceEvent::Connected(device.clone()));
+        let mut tx2 = Tx::default();
+        assert!(poll(&mut s, &mut tx2));
+        assert_eq!(s.active_banners().len(), 1);
+
+        // Review files opens the EdgeTX drop form pre-populated with the device's CSVs.
+        s.handle_notification_action(NotificationAction::ReviewDeviceFiles {
+            device_id: device.id.clone(),
+        });
+        assert_eq!(s.route, Route::Import);
+        assert_eq!(s.import_step, ImportStep::EdgeTx);
+        assert_eq!(s.edgetx_files.len(), 1);
+        assert!(s.active_banners().is_empty());
     }
 }

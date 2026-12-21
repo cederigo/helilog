@@ -17,6 +17,7 @@ use crate::ui::flights_list::{flights_list_screen, flights_model_dropdown_overla
 use crate::ui::import::import_screen;
 use crate::ui::model_detail::model_detail_screen;
 use crate::ui::nav::top_nav;
+use crate::ui::notifications::notification_rail;
 use crate::ui::palette;
 use crate::ui::theme::{self, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
 
@@ -30,30 +31,36 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(p.background)
         .pt(top)
         .child(top_nav(&p).key("top-nav"))
-        .child(el().w_full().h(1.0).fill(p.border).key("nav-sep"))
-        // Only the content pane scrolls; the nav stays pinned like native app chrome.
-        .child(
-            col()
-                .key("content-scroll")
-                .w_full()
-                .grow(1.0)
-                .scroll(ScrollSpec::default())
-                // `items_center` + `max_w` reproduce `main.max-w-5xl.mx-auto`.
-                .child(
-                    col()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            col()
-                                .w_full()
-                                .max_w(theme::CONTENT_MAX_W)
-                                .px(24.0)
-                                .py(32.0)
-                                .pb(32.0 + bottom)
-                                .child(screen(s, &p)),
-                        ),
-                ),
-        );
+        .child(el().w_full().h(1.0).fill(p.border).key("nav-sep"));
+
+    if let Some(rail) = notification_rail(s, &p) {
+        root = root.child(rail);
+    }
+
+    // Only the content pane scrolls; the nav and notification rail stay pinned
+    // like native app chrome.
+    root = root.child(
+        col()
+            .key("content-scroll")
+            .w_full()
+            .grow(1.0)
+            .scroll(ScrollSpec::default())
+            // `items_center` + `max_w` reproduce `main.max-w-5xl.mx-auto`.
+            .child(
+                col()
+                    .w_full()
+                    .items_center()
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(theme::CONTENT_MAX_W)
+                            .px(24.0)
+                            .py(32.0)
+                            .pb(32.0 + bottom)
+                            .child(screen(s, &p)),
+                    ),
+            ),
+    );
 
     if let Some((backdrop, menu)) = flights_model_dropdown_overlay(s, &p) {
         root = root.child(backdrop).child(menu);

@@ -9,8 +9,10 @@
 
 pub mod config;
 pub mod db;
+pub mod device;
 pub mod format;
 pub mod import;
+pub mod notifications;
 pub mod state;
 pub mod ui;
 pub mod view;
