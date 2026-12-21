@@ -71,7 +71,7 @@ pub struct ImportCounts {
 #[derive(Debug, Clone)]
 pub struct ImportRecord {
     pub id: i64,
-    /// Parser key: `"edgetx"` (or `"vbar_v2"` once the VBar stub is implemented).
+    /// Parser key: `"edgetx"` or `"vbar-cloud"`.
     pub format: String,
     #[allow(dead_code)]
     pub description: Option<String>,

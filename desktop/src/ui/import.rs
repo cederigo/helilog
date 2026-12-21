@@ -152,7 +152,7 @@ fn source_card(p: &Palette, title: &str, description: &str, on_select: Option<fn
     card
 }
 
-/// The "Previous imports" card, hidden while the first fetch is in flight or
+/// The "Imports" card, hidden while the first fetch is in flight or
 /// when there are no rows (the web's `isPending || length === 0 → null`).
 fn history_card(s: &State, p: &Palette) -> Option<El> {
     if s.import_history_loading || s.import_history.is_empty() {
@@ -160,14 +160,14 @@ fn history_card(s: &State, p: &Palette) -> Option<El> {
     }
     Some(
         card::card(p, false)
-            .child(card::card_header(p, "Previous imports", None))
+            .child(card::card_header(p, "Imports", None))
             .child(history_table(s, p)),
     )
 }
 
 /// Fixed column widths in points; the action column absorbs the remaining width
 /// on complete rows (and fits flush right on status rows).
-const COL_SOURCE: f32 = 110.0;
+const COL_SOURCE: f32 = 128.0;
 const COL_DATE: f32 = 185.0;
 const COL_COUNT: f32 = 95.0;
 
@@ -219,7 +219,11 @@ fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
         .w_full()
         .fill(Color::TRANSPARENT)
         .hover_fill(p.row_hover)
-        .child(cell("source", Some(COL_SOURCE), badge(p, &record.format, BadgeTone::Outline)))
+        .child(cell(
+            "source",
+            Some(COL_SOURCE),
+            badge(p, service::source_format_label(&record.format), BadgeTone::Outline),
+        ))
         .child(cell(
             "date",
             Some(COL_DATE),
@@ -391,7 +395,7 @@ fn history_actions(
     warning_count: usize,
 ) -> El {
     let id = record.id;
-    let is_vbar = record.format == service::FORMAT_VBAR;
+    let is_vbar = service::is_vbar_format(&record.format);
 
     // Multiple imports may run in parallel; only guard this specific row.
     let can_restart = !s.is_import_running(id);

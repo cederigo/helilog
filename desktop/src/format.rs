@@ -1,7 +1,7 @@
 //! Display formatting, mirroring `apps/frontend/src/lib/format.ts` so the native app
 //! reads like the web UI.
 
-use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
 
 /// `formatDuration`: seconds → `"Xm Ys"`.
 pub fn duration(seconds: i64) -> String {
@@ -121,4 +121,107 @@ pub fn charge(value: Option<f64>) -> String {
 /// The web's `formatOptional` placeholder for missing values.
 fn em_dash() -> String {
     "—".to_owned()
+}
+
+/// Human-readable age of a model derived from its first flight date relative to today
+/// (in the pilot's local calendar), e.g. `"1 year, 4 months"`, `"3 months, 12 days"`,
+/// `"5 days"`, or `"< 1 day"`.
+pub fn model_age(first_flight: NaiveDateTime) -> String {
+    model_age_as_of(first_flight, Local::now().date_naive())
+}
+
+/// Pure helper for [`model_age`] accepting an explicit local `today` date for testing.
+pub fn model_age_as_of(first_flight: NaiveDateTime, today: NaiveDate) -> String {
+    let first_date = Local.from_utc_datetime(&first_flight).date_naive();
+    let (years, months, days) = calendar_diff(first_date, today);
+    let plural = |n: u32, unit: &str| {
+        if n == 1 {
+            format!("{n} {unit}")
+        } else {
+            format!("{n} {unit}s")
+        }
+    };
+    if years >= 1 {
+        if months == 0 {
+            plural(years, "year")
+        } else {
+            format!("{}, {}", plural(years, "year"), plural(months, "month"))
+        }
+    } else if months >= 1 {
+        if days == 0 {
+            plural(months, "month")
+        } else {
+            format!("{}, {}", plural(months, "month"), plural(days, "day"))
+        }
+    } else if days >= 1 {
+        plural(days, "day")
+    } else {
+        "< 1 day".to_owned()
+    }
+}
+
+fn calendar_diff(from: NaiveDate, to: NaiveDate) -> (u32, u32, u32) {
+    if to <= from {
+        return (0, 0, 0);
+    }
+    let mut years = to.year() - from.year();
+    let mut months = to.month() as i32 - from.month() as i32;
+    let mut days = to.day() as i32 - from.day() as i32;
+    if days < 0 {
+        months -= 1;
+        let (prev_y, prev_m) = if to.month() == 1 {
+            (to.year() - 1, 12)
+        } else {
+            (to.year(), to.month() - 1)
+        };
+        days += days_in_month(prev_y, prev_m) as i32;
+    }
+    if months < 0 {
+        years -= 1;
+        months += 12;
+    }
+    (years.max(0) as u32, months.max(0) as u32, days.max(0) as u32)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let next = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)
+    };
+    next.and_then(|d| d.pred_opt()).map_or(30, |d| d.day())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveTime;
+
+    fn local_noon_utc(y: i32, m: u32, d: u32) -> NaiveDateTime {
+        let dt = NaiveDate::from_ymd_opt(y, m, d)
+            .expect("valid date")
+            .and_time(NaiveTime::from_hms_opt(12, 0, 0).expect("noon"));
+        dt.and_local_timezone(Local)
+            .earliest()
+            .map_or(dt, |t| t.naive_utc())
+    }
+
+    #[test]
+    fn model_age_formats_days_months_and_years() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert_eq!(model_age_as_of(local_noon_utc(2026, 12, 21), today), "< 1 day");
+        assert_eq!(model_age_as_of(local_noon_utc(2026, 12, 22), today), "< 1 day");
+        assert_eq!(model_age_as_of(local_noon_utc(2026, 12, 20), today), "1 day");
+        assert_eq!(model_age_as_of(local_noon_utc(2026, 12, 7), today), "14 days");
+        assert_eq!(model_age_as_of(local_noon_utc(2026, 11, 21), today), "1 month");
+        assert_eq!(
+            model_age_as_of(local_noon_utc(2026, 9, 10), today),
+            "3 months, 11 days"
+        );
+        assert_eq!(model_age_as_of(local_noon_utc(2025, 12, 21), today), "1 year");
+        assert_eq!(
+            model_age_as_of(local_noon_utc(2024, 9, 1), today),
+            "2 years, 3 months"
+        );
+    }
 }

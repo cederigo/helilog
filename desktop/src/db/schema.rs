@@ -92,6 +92,16 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    model_photo (id) {
+        id -> BigInt,
+        model_id -> BigInt,
+        filename -> Text,
+        original_name -> Text,
+        created_at -> Timestamp,
+    }
+}
+
 diesel::joinable!(battery -> import (import_id));
 diesel::joinable!(flight -> battery (battery_id));
 diesel::joinable!(flight -> import (import_id));
@@ -99,6 +109,7 @@ diesel::joinable!(flight -> model (model_id));
 diesel::joinable!(flight_telemetry_point -> flight (flight_id));
 diesel::joinable!(maintenance_record -> model (model_id));
 diesel::joinable!(model -> import (import_id));
+diesel::joinable!(model_photo -> model (model_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
-    battery,flight,flight_telemetry_point,import,maintenance_record,model,);
+    battery,flight,flight_telemetry_point,import,maintenance_record,model,model_photo,);

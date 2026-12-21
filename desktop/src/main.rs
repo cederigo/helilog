@@ -38,11 +38,16 @@ fn main() {
     // pipelines' progress sink, `poll` drains finished answers each frame.
     spec.setup = Some(|s: &mut State, waker| {
         s.dashboard_latest.set_waker(waker.clone());
+        s.dashboard_day_flights_latest.set_waker(waker.clone());
         s.flights_list_latest.set_waker(waker.clone());
         s.model_detail_latest.set_waker(waker.clone());
         s.model_rename_latest.set_waker(waker.clone());
+        s.model_delete_latest.set_waker(waker.clone());
+        s.model_photo_upload_latest.set_waker(waker.clone());
+        s.model_photo_delete_latest.set_waker(waker.clone());
         s.flight_detail_latest.set_waker(waker.clone());
         s.flight_merge_latest.set_waker(waker.clone());
+        s.flight_reassign_latest.set_waker(waker.clone());
         s.import_action.set_waker(waker.clone());
         s.import_delete.set_waker(waker.clone());
         s.import_history_latest.set_waker(waker.clone());

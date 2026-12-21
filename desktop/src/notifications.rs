@@ -135,7 +135,7 @@ impl ActiveImport {
 pub fn format_display_label(format: &str) -> &'static str {
     match format {
         service::FORMAT_EDGETX => "EdgeTX",
-        service::FORMAT_VBAR => "VBar Cloud",
+        f if service::is_vbar_format(f) => "VBar Cloud",
         _ => "Import",
     }
 }

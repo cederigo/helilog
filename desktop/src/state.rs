@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Datelike, Local, NaiveDate};
-use rune::{Latest, TextEdit, Tx, Waker};
+use rune::{Image, ImageCache, Latest, TextEdit, Tx, Waker};
 
 use crate::config::Config;
 use crate::db::{self, flights, models, stats};
@@ -108,10 +108,37 @@ pub enum FlightsListLoad {
     Error(String),
 }
 
-/// Everything the Model Detail screen renders: the model record and its flights.
+/// One uploaded model photo ready for UI rendering (DB metadata + decoded Rune image handle).
+#[derive(Clone)]
+pub struct ModelPhotoItem {
+    pub photo: models::ModelPhoto,
+    pub path: PathBuf,
+    pub image: Option<Image>,
+}
+
+/// How the user chooses to handle a model's flights inside the Delete Model panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ModelDeleteMode {
+    #[default]
+    Transfer,
+    DeleteFlights,
+}
+
+/// Raw background snapshot for the Model Detail screen (before attaching `ImageCache` handles).
+pub struct ModelDetailSnapshot {
+    pub model: models::Model,
+    pub flights: Vec<flights::Flight>,
+    pub photos: Vec<models::ModelPhoto>,
+    pub other_models: Vec<models::ModelRef>,
+}
+
+/// Everything the Model Detail screen renders: the model record, its flights, its
+/// uploaded photos, and other models available as flight-transfer targets.
 pub struct ModelDetailData {
     pub model: models::Model,
     pub flights: Vec<flights::Flight>,
+    pub photos: Vec<ModelPhotoItem>,
+    pub other_models: Vec<models::ModelRef>,
 }
 
 /// Load state of the Model Detail screen.
@@ -125,12 +152,13 @@ pub enum ModelDetailLoad {
 }
 
 /// Everything the flight detail screen renders, bundled into one background
-/// request so the flight record, telemetry points, and merge suggestion stay
-/// consistent.
+/// request so the flight record, telemetry points, merge suggestion, and
+/// available models for reassignment stay consistent.
 pub struct FlightDetailData {
     pub flight: flights::FlightDetail,
     pub telemetry: Arc<Vec<flights::TelemetryPoint>>,
     pub merge_into_id: Option<i64>,
+    pub models: Vec<models::ModelRef>,
 }
 
 /// Load state of the flight detail screen.
@@ -386,10 +414,30 @@ pub struct State {
     pub model_rename_input: TextEdit,
     pub model_rename_busy: bool,
     pub model_rename_error: Option<String>,
-    /// Dedicated slot for loading a model's details and flights.
-    pub model_detail_latest: Latest<(i64, Result<ModelDetailData, String>)>,
+    /// Inline delete confirmation panel on the Model Detail screen.
+    pub model_delete_open: bool,
+    pub model_delete_mode: ModelDeleteMode,
+    pub model_delete_target_id: Option<i64>,
+    pub model_delete_target_menu_open: bool,
+    pub model_delete_busy: bool,
+    pub model_delete_error: Option<String>,
+    /// Model photos upload / delete / lightbox state.
+    pub model_photo_busy: bool,
+    pub model_photo_error: Option<String>,
+    pub model_photo_hover: bool,
+    pub model_photo_pending_delete: Option<i64>,
+    pub model_photo_lightbox_id: Option<i64>,
+    pub model_photo_lightbox_image: Option<Image>,
+    /// Dedicated slot for loading a model's details, flights, photos, and other models.
+    pub model_detail_latest: Latest<(i64, Result<ModelDetailSnapshot, String>)>,
     /// Dedicated slot for renaming a model.
     pub model_rename_latest: Latest<(i64, Result<models::Model, String>)>,
+    /// Dedicated slot for deleting a model (with flight transfer or cascade delete).
+    pub model_delete_latest: Latest<(i64, models::DeleteModelFlightsAction, Result<(), String>)>,
+    /// Dedicated slot for uploading photos to a model.
+    pub model_photo_upload_latest: Latest<(i64, Result<Vec<models::ModelPhoto>, String>)>,
+    /// Dedicated slot for deleting a single model photo.
+    pub model_photo_delete_latest: Latest<(i64, i64, Result<(), String>)>,
 
     // -- Flight detail screen ------------------------------------------------
     pub flight_detail: FlightDetailLoad,
@@ -400,10 +448,20 @@ pub struct State {
     pub merge_busy: bool,
     /// Error from the last merge attempt, cleared on navigation.
     pub merge_error: Option<String>,
+    /// Open state of the "Assign to model" dropdown on Flight Detail.
+    pub flight_model_menu_open: bool,
+    /// True while reassigning a flight to another model.
+    pub flight_reassign_busy: bool,
+    /// Error from the last flight model reassignment attempt.
+    pub flight_reassign_error: Option<String>,
     /// Dedicated slot for loading a flight's detail + telemetry + merge suggestion.
     pub flight_detail_latest: Latest<(i64, Result<FlightDetailData, String>)>,
     /// Dedicated slot for merging a flight with its preceding continuation flight.
     pub flight_merge_latest: Latest<Result<i64, String>>,
+    /// Dedicated slot for reassigning a flight to another model.
+    pub flight_reassign_latest: Latest<(i64, Result<(), String>)>,
+    /// Rune async image decoder cache for local model photos.
+    image_cache: ImageCache,
 
     // -- Import screens ------------------------------------------------------
     /// Which step of the import screen is shown.
@@ -527,15 +585,35 @@ impl State {
             model_rename_input: TextEdit::default(),
             model_rename_busy: false,
             model_rename_error: None,
+            model_delete_open: false,
+            model_delete_mode: ModelDeleteMode::default(),
+            model_delete_target_id: None,
+            model_delete_target_menu_open: false,
+            model_delete_busy: false,
+            model_delete_error: None,
+            model_photo_busy: false,
+            model_photo_error: None,
+            model_photo_hover: false,
+            model_photo_pending_delete: None,
+            model_photo_lightbox_id: None,
+            model_photo_lightbox_image: None,
             model_detail_latest: Latest::default(),
             model_rename_latest: Latest::default(),
+            model_delete_latest: Latest::default(),
+            model_photo_upload_latest: Latest::default(),
+            model_photo_delete_latest: Latest::default(),
             flight_detail: FlightDetailLoad::default(),
             flight_chart: TelemetryChartState::default(),
             confirm_merge: false,
             merge_busy: false,
             merge_error: None,
+            flight_model_menu_open: false,
+            flight_reassign_busy: false,
+            flight_reassign_error: None,
             flight_detail_latest: Latest::default(),
             flight_merge_latest: Latest::default(),
+            flight_reassign_latest: Latest::default(),
+            image_cache: ImageCache::new(Arc::new(|| {})),
             import_step: ImportStep::default(),
             import_history: Vec::new(),
             import_history_loading: false,
@@ -576,8 +654,10 @@ impl State {
     }
 
     /// Store the app's waker (set in `AppSpec::setup`): it rides into every
-    /// pipeline's progress sink, so a pushed snapshot wakes [`poll`] immediately.
+    /// pipeline's progress sink and the image cache, so pushed events and decoded
+    /// images wake [`poll`] / render immediately.
     pub fn set_waker(&mut self, waker: Waker) {
+        self.image_cache = ImageCache::new(waker.clone());
         self.waker = Some(waker);
     }
 
@@ -822,11 +902,19 @@ impl State {
     pub fn navigate_top_level(&mut self, target: Route) {
         self.nav_history.clear();
         self.route_return = Route::Dashboard;
-        self.flights_model_menu_open = false;
+        self.close_transient_overlays();
         self.route = target;
         if target == Route::Flights {
             self.refresh_flights_list();
         }
+    }
+
+    fn close_transient_overlays(&mut self) {
+        self.flights_model_menu_open = false;
+        self.flight_model_menu_open = false;
+        self.model_delete_target_menu_open = false;
+        self.model_photo_lightbox_id = None;
+        self.model_photo_lightbox_image = None;
     }
 
     fn push_history(&mut self, from: Route) {
@@ -978,23 +1066,36 @@ impl State {
 
     // -- Model detail screen -------------------------------------------------
 
-    /// Open a model's detail screen and fetch its record and flights.
+    /// Open a model's detail screen and fetch its record, flights, and photos.
     pub fn open_model_detail(&mut self, id: i64) {
         if !matches!(self.route, Route::ModelDetail(_)) {
             let prev = self.route;
             self.push_history(prev);
         }
-        self.flights_model_menu_open = false;
+        self.close_transient_overlays();
         self.route = Route::ModelDetail(id);
+        self.reset_model_detail_ui();
+        self.refresh_model_detail(id);
+    }
+
+    fn reset_model_detail_ui(&mut self) {
         self.model_rename_editing = false;
         self.model_rename_error = None;
-        self.refresh_model_detail(id);
+        self.model_delete_open = false;
+        self.model_delete_mode = ModelDeleteMode::Transfer;
+        self.model_delete_target_id = None;
+        self.model_delete_target_menu_open = false;
+        self.model_delete_error = None;
+        self.model_photo_error = None;
+        self.model_photo_hover = false;
+        self.model_photo_pending_delete = None;
+        self.model_photo_lightbox_id = None;
+        self.model_photo_lightbox_image = None;
     }
 
     /// Return from the model detail screen to the previous route.
     pub fn model_detail_back(&mut self) {
-        self.model_rename_editing = false;
-        self.model_rename_error = None;
+        self.reset_model_detail_ui();
         let target = self.pop_history();
         let target = if matches!(target, Route::ModelDetail(_)) {
             Route::Dashboard
@@ -1004,7 +1105,7 @@ impl State {
         self.navigate_to_restored(target);
     }
 
-    /// (Re)fetch the model record and all of its flights from the local db.
+    /// (Re)fetch the model record, its flights, its photos, and other models from the local db.
     pub fn refresh_model_detail(&mut self, id: i64) {
         let db_path = self.config.db_path.clone();
         let keep_visible = matches!(
@@ -1015,7 +1116,7 @@ impl State {
             self.model_detail = ModelDetailLoad::Loading(id);
         }
         self.model_detail_latest.request(id, move |model_id| {
-            let outcome = (|| -> Result<ModelDetailData, String> {
+            let outcome = (|| -> Result<ModelDetailSnapshot, String> {
                 let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
                 let Some(model) =
                     models::find_by_id(&mut conn, model_id).map_err(|err| err.to_string())?
@@ -1024,7 +1125,14 @@ impl State {
                 };
                 let flights =
                     flights::find_by_model(&mut conn, model_id).map_err(|err| err.to_string())?;
-                Ok(ModelDetailData { model, flights })
+                let photos =
+                    models::find_photos(&mut conn, model_id).map_err(|err| err.to_string())?;
+                let other_models = models::find_all(&mut conn)
+                    .map_err(|err| err.to_string())?
+                    .into_iter()
+                    .filter(|m| m.id != model_id)
+                    .collect();
+                Ok(ModelDetailSnapshot { model, flights, photos, other_models })
             })();
             (model_id, outcome)
         });
@@ -1035,6 +1143,8 @@ impl State {
         let ModelDetailLoad::Ready(data) = &self.model_detail else {
             return;
         };
+        self.model_delete_open = false;
+        self.model_delete_target_menu_open = false;
         self.model_rename_input = TextEdit::new(&data.model.name);
         self.model_rename_editing = true;
         self.model_rename_error = None;
@@ -1089,14 +1199,251 @@ impl State {
         });
     }
 
-    fn apply_model_detail(&mut self, (id, result): (i64, Result<ModelDetailData, String>)) -> bool {
+    /// Toggle the inline Delete Model confirmation panel, selecting a safe default
+    /// flight-handling option (transfer if another model exists, else delete flights).
+    pub fn toggle_model_delete_panel(&mut self) {
+        if self.model_delete_open {
+            self.cancel_model_delete();
+            return;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        self.model_rename_editing = false;
+        self.model_delete_open = true;
+        self.model_delete_error = None;
+        self.model_delete_target_menu_open = false;
+        if let Some(first_other) = data.other_models.first() {
+            self.model_delete_mode = ModelDeleteMode::Transfer;
+            if self
+                .model_delete_target_id
+                .is_none_or(|id| !data.other_models.iter().any(|m| m.id == id))
+            {
+                self.model_delete_target_id = Some(first_other.id);
+            }
+        } else {
+            self.model_delete_mode = ModelDeleteMode::DeleteFlights;
+            self.model_delete_target_id = None;
+        }
+    }
+
+    pub fn cancel_model_delete(&mut self) {
+        self.model_delete_open = false;
+        self.model_delete_target_menu_open = false;
+        self.model_delete_error = None;
+    }
+
+    pub fn set_model_delete_mode(&mut self, mode: ModelDeleteMode) {
+        self.model_delete_mode = mode;
+        self.model_delete_target_menu_open = false;
+        self.model_delete_error = None;
+        if mode == ModelDeleteMode::Transfer
+            && self.model_delete_target_id.is_none()
+            && let ModelDetailLoad::Ready(data) = &self.model_detail
+        {
+            self.model_delete_target_id = data.other_models.first().map(|m| m.id);
+        }
+    }
+
+    pub fn set_model_delete_target(&mut self, target_id: i64) {
+        self.model_delete_target_id = Some(target_id);
+        self.model_delete_mode = ModelDeleteMode::Transfer;
+        self.model_delete_target_menu_open = false;
+        self.model_delete_error = None;
+    }
+
+    /// True when the Delete Model confirmation button can be submitted.
+    pub fn model_delete_can_submit(&self) -> bool {
+        if self.model_delete_busy {
+            return false;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return false;
+        };
+        if data.flights.is_empty() {
+            return true;
+        }
+        match self.model_delete_mode {
+            ModelDeleteMode::DeleteFlights => true,
+            ModelDeleteMode::Transfer => self
+                .model_delete_target_id
+                .is_some_and(|tid| data.other_models.iter().any(|m| m.id == tid)),
+        }
+    }
+
+    /// Delete the currently displayed model (either transferring its flights to another
+    /// model or deleting them along with the model) and remove its photo files on disk.
+    pub fn submit_model_delete(&mut self) {
+        if !self.model_delete_can_submit() {
+            return;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        let model_id = data.model.id;
+        let action = if data.flights.is_empty() || self.model_delete_mode == ModelDeleteMode::DeleteFlights {
+            models::DeleteModelFlightsAction::DeleteFlights
+        } else {
+            let Some(target_id) = self.model_delete_target_id else {
+                self.model_delete_error = Some("Select a model to transfer flights to".to_owned());
+                return;
+            };
+            models::DeleteModelFlightsAction::TransferTo(target_id)
+        };
+
+        let db_path = self.config.db_path.clone();
+        let photos_dir = self.config.model_photos_dir();
+        self.model_delete_busy = true;
+        self.model_delete_target_menu_open = false;
+        self.model_delete_error = None;
+        self.model_delete_latest.request((model_id, action), move |(id, act)| {
+            let outcome = (|| -> Result<(), String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                let removed_photos = models::delete(&mut conn, id, act).map_err(|err| err.to_string())?;
+                for filename in removed_photos {
+                    models::remove_photo_file(&photos_dir, &filename);
+                }
+                Ok(())
+            })();
+            (id, act, outcome)
+        });
+    }
+
+    /// Upload one or more photo files for the currently displayed model.
+    pub fn upload_model_photos(&mut self, paths: Vec<PathBuf>) {
+        if self.model_photo_busy || paths.is_empty() {
+            return;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        let model_id = data.model.id;
+        let db_path = self.config.db_path.clone();
+        let photos_dir = self.config.model_photos_dir();
+        self.model_photo_busy = true;
+        self.model_photo_error = None;
+        self.model_photo_hover = false;
+        self.model_photo_upload_latest.request((model_id, paths), move |(id, files)| {
+            let outcome = (|| -> Result<Vec<models::ModelPhoto>, String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                models::upload_photos(&mut conn, &photos_dir, id, &files)
+                    .map_err(|err| err.to_string())
+            })();
+            (id, outcome)
+        });
+    }
+
+    /// Arm or disarm two-step inline removal confirmation for one model photo.
+    pub fn toggle_model_photo_delete_confirm(&mut self, photo_id: i64) {
+        self.model_photo_pending_delete = if self.model_photo_pending_delete == Some(photo_id) {
+            None
+        } else {
+            Some(photo_id)
+        };
+    }
+
+    /// Permanently delete a single uploaded photo from DB and disk.
+    pub fn delete_model_photo(&mut self, photo_id: i64) {
+        if self.model_photo_busy {
+            return;
+        }
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        let model_id = data.model.id;
+        let db_path = self.config.db_path.clone();
+        let photos_dir = self.config.model_photos_dir();
+        self.model_photo_busy = true;
+        self.model_photo_error = None;
+        self.model_photo_pending_delete = None;
+        self.model_photo_delete_latest.request((model_id, photo_id), move |(mid, pid)| {
+            let outcome = (|| -> Result<(), String> {
+                let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                models::delete_photo(&mut conn, &photos_dir, pid).map_err(|err| err.to_string())
+            })();
+            (mid, pid, outcome)
+        });
+    }
+
+    /// Open a full-size photo preview overlay for `photo_id`.
+    pub fn open_photo_lightbox(&mut self, photo_id: i64) {
+        let ModelDetailLoad::Ready(data) = &self.model_detail else {
+            return;
+        };
+        let Some(item) = data.photos.iter().find(|p| p.photo.id == photo_id) else {
+            return;
+        };
+        let img = self.image_cache.file_scaled(&item.path, 960.0, 2.0);
+        self.model_photo_lightbox_id = Some(photo_id);
+        self.model_photo_lightbox_image = Some(img);
+    }
+
+    /// Close the photo lightbox overlay.
+    pub fn close_photo_lightbox(&mut self) {
+        self.model_photo_lightbox_id = None;
+        self.model_photo_lightbox_image = None;
+    }
+
+    /// Step to the previous (`-1`) or next (`+1`) photo in the lightbox.
+    pub fn step_photo_lightbox(&mut self, delta: isize) {
+        let Some(current_id) = self.model_photo_lightbox_id else {
+            return;
+        };
+        let next_id = {
+            let ModelDetailLoad::Ready(data) = &self.model_detail else {
+                return;
+            };
+            if data.photos.len() < 2 {
+                return;
+            }
+            let Some(idx) = data.photos.iter().position(|p| p.photo.id == current_id) else {
+                return;
+            };
+            let len = data.photos.len() as isize;
+            let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
+            data.photos[next_idx].photo.id
+        };
+        self.open_photo_lightbox(next_id);
+    }
+
+    fn apply_model_detail(
+        &mut self,
+        (id, result): (i64, Result<ModelDetailSnapshot, String>),
+    ) -> bool {
         if self.route != Route::ModelDetail(id) {
             return false;
         }
-        self.model_detail = match result {
-            Ok(data) => ModelDetailLoad::Ready(data),
-            Err(err) => ModelDetailLoad::Error(err),
-        };
+        match result {
+            Ok(snapshot) => {
+                let photos_dir = self.config.model_photos_dir();
+                let photos = snapshot
+                    .photos
+                    .into_iter()
+                    .map(|photo| {
+                        let path = photos_dir.join(&photo.filename);
+                        let image = path
+                            .exists()
+                            .then(|| self.image_cache.file_scaled(&path, 360.0, 2.0));
+                        ModelPhotoItem { photo, path, image }
+                    })
+                    .collect();
+                if self
+                    .model_delete_target_id
+                    .is_some_and(|tid| !snapshot.other_models.iter().any(|m| m.id == tid))
+                {
+                    self.model_delete_target_id = snapshot.other_models.first().map(|m| m.id);
+                }
+                self.model_detail = ModelDetailLoad::Ready(ModelDetailData {
+                    model: snapshot.model,
+                    flights: snapshot.flights,
+                    photos,
+                    other_models: snapshot.other_models,
+                });
+            }
+            Err(err) => {
+                self.model_detail = ModelDetailLoad::Error(err);
+            }
+        }
         true
     }
 
@@ -1126,19 +1473,110 @@ impl State {
         true
     }
 
+    fn apply_model_delete(
+        &mut self,
+        (id, action, result): (i64, models::DeleteModelFlightsAction, Result<(), String>),
+    ) -> bool {
+        self.model_delete_busy = false;
+        match result {
+            Ok(()) => {
+                self.reset_model_detail_ui();
+                self.model_detail = ModelDetailLoad::Idle;
+                if self.flights_model_filter == Some(id) {
+                    self.flights_model_filter = None;
+                }
+                self.refresh_dashboard();
+                self.refresh_flights_list_if_loaded();
+
+                if self.route == Route::ModelDetail(id) {
+                    let deleted_flights =
+                        matches!(action, models::DeleteModelFlightsAction::DeleteFlights);
+                    let mut target = Route::Dashboard;
+                    while let Some(prev) = self.nav_history.pop() {
+                        if prev == Route::ModelDetail(id) {
+                            continue;
+                        }
+                        if deleted_flights && matches!(prev, Route::FlightDetail(_)) {
+                            continue;
+                        }
+                        target = prev;
+                        break;
+                    }
+                    self.route_return = self.nav_history.last().copied().unwrap_or(Route::Dashboard);
+                    self.navigate_to_restored(target);
+                }
+            }
+            Err(err) => {
+                if self.route == Route::ModelDetail(id) {
+                    self.model_delete_error = Some(err);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_model_photo_upload(
+        &mut self,
+        (model_id, result): (i64, Result<Vec<models::ModelPhoto>, String>),
+    ) -> bool {
+        self.model_photo_busy = false;
+        match result {
+            Ok(_) => {
+                self.model_photo_error = None;
+                if self.route == Route::ModelDetail(model_id) {
+                    self.refresh_model_detail(model_id);
+                }
+            }
+            Err(err) => {
+                if self.route == Route::ModelDetail(model_id) {
+                    self.model_photo_error = Some(err);
+                }
+            }
+        }
+        true
+    }
+
+    fn apply_model_photo_delete(
+        &mut self,
+        (model_id, photo_id, result): (i64, i64, Result<(), String>),
+    ) -> bool {
+        self.model_photo_busy = false;
+        if self.model_photo_pending_delete == Some(photo_id) {
+            self.model_photo_pending_delete = None;
+        }
+        if self.model_photo_lightbox_id == Some(photo_id) {
+            self.close_photo_lightbox();
+        }
+        match result {
+            Ok(()) => {
+                self.model_photo_error = None;
+                if self.route == Route::ModelDetail(model_id) {
+                    self.refresh_model_detail(model_id);
+                }
+            }
+            Err(err) => {
+                if self.route == Route::ModelDetail(model_id) {
+                    self.model_photo_error = Some(err);
+                }
+            }
+        }
+        true
+    }
+
     // -- Flight detail screen ------------------------------------------------
 
-    /// Open a flight's detail screen and fetch its record, telemetry, and merge
-    /// suggestion from the local db.
+    /// Open a flight's detail screen and fetch its record, telemetry, merge
+    /// suggestion, and model options from the local db.
     pub fn open_flight_detail(&mut self, id: i64) {
         if !matches!(self.route, Route::FlightDetail(_)) {
             let prev = self.route;
             self.push_history(prev);
         }
-        self.flights_model_menu_open = false;
+        self.close_transient_overlays();
         self.route = Route::FlightDetail(id);
         self.confirm_merge = false;
         self.merge_error = None;
+        self.flight_reassign_error = None;
         self.flight_chart.reset();
         self.refresh_flight_detail(id);
     }
@@ -1147,6 +1585,8 @@ impl State {
     pub fn flight_detail_back(&mut self) {
         self.confirm_merge = false;
         self.merge_error = None;
+        self.flight_model_menu_open = false;
+        self.flight_reassign_error = None;
         let target = self.pop_history();
         let target = if matches!(target, Route::FlightDetail(_)) {
             Route::Dashboard
@@ -1156,7 +1596,8 @@ impl State {
         self.navigate_to_restored(target);
     }
 
-    /// (Re)fetch the flight detail, telemetry points, and continuation merge suggestion.
+    /// (Re)fetch the flight detail, telemetry points, continuation merge suggestion,
+    /// and available models for reassignment.
     pub fn refresh_flight_detail(&mut self, id: i64) {
         let db_path = self.config.db_path.clone();
         let keep_visible = matches!(
@@ -1176,14 +1617,43 @@ impl State {
                 };
                 let merge_into_id = flights::merge_suggestion(&mut conn, flight_id)
                     .map_err(|err| err.to_string())?;
+                let models = models::find_all(&mut conn).map_err(|err| err.to_string())?;
                 Ok(FlightDetailData {
                     flight,
                     telemetry: Arc::new(telemetry),
                     merge_into_id,
+                    models,
                 })
             })();
             (flight_id, outcome)
         });
+    }
+
+    /// Reassign the currently displayed flight to `target_model_id` (background).
+    pub fn reassign_flight_model(&mut self, target_model_id: i64) {
+        self.flight_model_menu_open = false;
+        if self.flight_reassign_busy {
+            return;
+        }
+        let FlightDetailLoad::Ready(data) = &self.flight_detail else {
+            return;
+        };
+        if data.flight.model_id == target_model_id {
+            return;
+        }
+        let flight_id = data.flight.id;
+        let db_path = self.config.db_path.clone();
+        self.flight_reassign_busy = true;
+        self.flight_reassign_error = None;
+        self.confirm_merge = false;
+        self.flight_reassign_latest
+            .request((flight_id, target_model_id), move |(fid, mid)| {
+                let outcome = (|| -> Result<(), String> {
+                    let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                    flights::reassign_model(&mut conn, fid, mid).map_err(|err| err.to_string())
+                })();
+                (fid, outcome)
+            });
     }
 
     /// Merge the currently displayed flight into its suggested previous continuation
@@ -1232,6 +1702,26 @@ impl State {
             }
             Err(err) => {
                 self.merge_error = Some(err);
+            }
+        }
+        true
+    }
+
+    fn apply_flight_reassign(&mut self, (flight_id, result): (i64, Result<(), String>)) -> bool {
+        self.flight_reassign_busy = false;
+        match result {
+            Ok(()) => {
+                self.flight_reassign_error = None;
+                self.refresh_dashboard();
+                self.refresh_flights_list_if_loaded();
+                if self.route == Route::FlightDetail(flight_id) {
+                    self.refresh_flight_detail(flight_id);
+                }
+            }
+            Err(err) => {
+                if self.route == Route::FlightDetail(flight_id) {
+                    self.flight_reassign_error = Some(err);
+                }
             }
         }
         true
@@ -2042,11 +2532,23 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     if let Some(outcome) = state.model_rename_latest.take() {
         changed |= state.apply_model_rename(outcome);
     }
+    if let Some(outcome) = state.model_delete_latest.take() {
+        changed |= state.apply_model_delete(outcome);
+    }
+    if let Some(outcome) = state.model_photo_upload_latest.take() {
+        changed |= state.apply_model_photo_upload(outcome);
+    }
+    if let Some(outcome) = state.model_photo_delete_latest.take() {
+        changed |= state.apply_model_photo_delete(outcome);
+    }
     if let Some(outcome) = state.flight_detail_latest.take() {
         changed |= state.apply_flight_detail(outcome);
     }
     if let Some(outcome) = state.flight_merge_latest.take() {
         changed |= state.apply_flight_merge(outcome);
+    }
+    if let Some(outcome) = state.flight_reassign_latest.take() {
+        changed |= state.apply_flight_reassign(outcome);
     }
     if let Some(outcome) = state.import_action.take() {
         changed |= state.apply_form_action(outcome);
@@ -2524,6 +3026,8 @@ mod tests {
                 import_id: None,
             },
             flights: Vec::new(),
+            photos: Vec::new(),
+            other_models: Vec::new(),
         });
 
         s.start_model_rename();
@@ -2740,5 +3244,72 @@ mod tests {
         assert_eq!(s.import_step, ImportStep::EdgeTx);
         assert_eq!(s.edgetx_files.len(), 1);
         assert!(s.active_banners().is_empty());
+    }
+
+    #[test]
+    fn model_delete_panel_defaults_to_transfer_and_cleans_navigation_on_success() {
+        use super::{
+            ModelDeleteMode, ModelDetailData, ModelDetailLoad, Route,
+        };
+        use crate::db::flights::Flight;
+        use crate::db::models::{DeleteModelFlightsAction, Model, ModelRef};
+
+        let (_db, mut s) = state_on("model-delete-ui");
+        s.route = Route::ModelDetail(1);
+        s.flights_model_filter = Some(1);
+        s.nav_history.push(Route::Flights);
+        s.nav_history.push(Route::FlightDetail(10));
+        s.model_detail = ModelDetailLoad::Ready(ModelDetailData {
+            model: Model {
+                id: 1,
+                name: "Logo 700".to_owned(),
+                maintenance_interval: None,
+                last_maintenance: None,
+                import_id: None,
+            },
+            flights: vec![Flight {
+                id: 10,
+                date: Utc::now().naive_utc(),
+                duration: 300,
+                max_power: None,
+                max_rpm: None,
+                charge_used: None,
+                model: ModelRef { id: 1, name: "Logo 700".to_owned() },
+            }],
+            photos: vec![],
+            other_models: vec![ModelRef { id: 2, name: "Oxy 3".to_owned() }],
+        });
+
+        s.toggle_model_delete_panel();
+        assert!(s.model_delete_open);
+        assert_eq!(s.model_delete_mode, ModelDeleteMode::Transfer);
+        assert_eq!(s.model_delete_target_id, Some(2));
+        assert!(s.model_delete_can_submit());
+
+        // Switching to DeleteFlights and landing Ok skips FlightDetail in history and
+        // clears the deleted model from flights_model_filter.
+        s.set_model_delete_mode(ModelDeleteMode::DeleteFlights);
+        assert!(s.apply_model_delete((1, DeleteModelFlightsAction::DeleteFlights, Ok(()))));
+        assert_eq!(s.route, Route::Flights);
+        assert_eq!(s.flights_model_filter, None);
+        assert!(!s.model_delete_open);
+    }
+
+    #[test]
+    fn flight_reassign_landing_clears_busy_and_surfaces_errors() {
+        use super::Route;
+
+        let (_db, mut s) = state_on("flight-reassign-ui");
+        s.route = Route::FlightDetail(7);
+        s.flight_reassign_busy = true;
+
+        assert!(s.apply_flight_reassign((7, Err("Model 99 not found".to_owned()))));
+        assert!(!s.flight_reassign_busy);
+        assert_eq!(s.flight_reassign_error.as_deref(), Some("Model 99 not found"));
+
+        s.flight_reassign_busy = true;
+        assert!(s.apply_flight_reassign((7, Ok(()))));
+        assert!(!s.flight_reassign_busy);
+        assert_eq!(s.flight_reassign_error, None);
     }
 }

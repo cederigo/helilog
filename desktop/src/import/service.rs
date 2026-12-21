@@ -42,8 +42,25 @@ use crate::db::{self, schema::{flight, model}};
 /// The parser key for EdgeTX imports (the backend's `parsers` map key).
 pub const FORMAT_EDGETX: &str = "edgetx";
 
-/// The parser key for VBar Cloud imports (the backend's `parsers` map key).
-pub const FORMAT_VBAR: &str = "vbar_v2";
+/// The parser key for VBar Cloud imports.
+pub const FORMAT_VBAR: &str = "vbar-cloud";
+
+/// Legacy VBar Cloud parser key written by earlier versions of the app.
+pub const FORMAT_VBAR_LEGACY: &str = "vbar_v2";
+
+/// True when `format` identifies a VBar Cloud import (current or legacy key).
+pub fn is_vbar_format(format: &str) -> bool {
+    format == FORMAT_VBAR || format == FORMAT_VBAR_LEGACY
+}
+
+/// Canonical source badge label for an import's `format` column.
+pub fn source_format_label(format: &str) -> &str {
+    if is_vbar_format(format) {
+        FORMAT_VBAR
+    } else {
+        format
+    }
+}
 
 /// `<data_dir>/imports/<id>_<format>/` — where an import's raw files live
 /// (the backend's `data/imports/<id>_<format>`).
@@ -127,7 +144,7 @@ fn parse_and_persist(
 ) -> Result<(), ImportError> {
     let parsed: ParsedImport = match format {
         FORMAT_EDGETX => parse_edgetx_dir(dir, Some(reporter))?,
-        FORMAT_VBAR => {
+        f if is_vbar_format(f) => {
             let creds = creds.ok_or_else(|| {
                 ImportError::Pipeline("VBar Cloud import requires credentials".to_owned())
             })?;
@@ -249,7 +266,7 @@ pub fn start_vbar_import(
 ) -> Result<i64, ImportError> {
     if creds.username.trim().is_empty() || creds.password.is_empty() {
         return Err(ImportError::Pipeline(
-            "vbar_v2 requires options.username and options.password".to_owned(),
+            "vbar-cloud requires options.username and options.password".to_owned(),
         ));
     }
     let mut conn = db::connect(&config.db_path)?;
@@ -312,7 +329,7 @@ pub fn reimport(
         .ok_or_else(|| ImportError::Pipeline(format!("Import {import_id} not found")))?;
     let format = record.format.clone();
     let raw_data_path = PathBuf::from(&record.raw_data_path);
-    if format == FORMAT_VBAR && creds.is_none() {
+    if is_vbar_format(&format) && creds.is_none() {
         return Err(ImportError::Pipeline(
             "VBar Cloud import requires credentials".to_owned(),
         ));

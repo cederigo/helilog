@@ -26,7 +26,8 @@ const CELL_RADIUS: f32 = 2.0;
 const GRID_PAD: f32 = 2.0;
 const DOW_COL_W: f32 = 28.0;
 const DOW_GAP: f32 = 8.0;
-const TOOLTIP_WIDTH: f32 = 228.0;
+const TOOLTIP_WIDTH: f32 = 248.0;
+const TOOLTIP_MAX_MODELS: usize = 3;
 
 const AXIS_LABEL: TextStyle = TextStyle::new(11.0, 400.0);
 const PILL_TEXT: TextStyle = TextStyle::new(12.0, 500.0).features("'tnum' 1");
@@ -273,8 +274,9 @@ pub fn activity_heatmap_card(
             } else {
                 (cx - 10.0 - TOOLTIP_WIDTH).max(0.0)
             };
-            let tip_y = (cy - 6.0).clamp(0.0, (grid_h - 54.0).max(0.0));
             let day_data = activity.days.get(&hovered);
+            let est_h = estimate_tooltip_height(day_data);
+            let tip_y = (cy - 6.0).clamp(0.0, (grid_h - est_h).max(0.0));
             canvas_wrap = canvas_wrap
                 .child(tooltip_box(p, hovered, day_data).absolute(tip_x, tip_y));
         }
@@ -416,6 +418,31 @@ fn legend(p: &Palette) -> El {
     row_el.child(text("More").font(CAPTION).color(p.muted_foreground))
 }
 
+fn format_tooltip_models(models: &[(String, i64)]) -> String {
+    let mut parts: Vec<String> = models
+        .iter()
+        .take(TOOLTIP_MAX_MODELS)
+        .map(|(name, count)| format!("{name} ×{count}"))
+        .collect();
+    if models.len() > TOOLTIP_MAX_MODELS {
+        parts.push(format!("+{} more", models.len() - TOOLTIP_MAX_MODELS));
+    }
+    parts.join(" · ")
+}
+
+fn estimate_tooltip_height(day: Option<&ActivityDay>) -> f32 {
+    let Some(day) = day else {
+        return 54.0;
+    };
+    if day.models.is_empty() {
+        return 54.0;
+    }
+    let summary_len = format_tooltip_models(&day.models).chars().count();
+    // ~34 chars fit on a 228pt CAPTION line; clamp to keep tooltip inside grid height.
+    let lines = ((summary_len as f32) / 34.0).ceil().clamp(1.0, 3.0);
+    54.0 + lines * 16.0
+}
+
 fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
     let mut box_el = col()
         .key("activity-tooltip")
@@ -424,6 +451,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
         .py(8.0)
         .gap(3.0)
         .radius(theme::RADIUS_CARD)
+        .clip_rounded(theme::RADIUS_CARD)
         .fill(p.background.alpha(0.95))
         .border(1.0, p.border)
         .child(
@@ -436,6 +464,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
         let flights_word = if day.flight_count == 1 { "flight" } else { "flights" };
         box_el = box_el.child(
             row()
+                .w_full()
                 .gap(6.0)
                 .center_y()
                 .child(
@@ -450,17 +479,14 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
                 ),
         );
         if !day.models.is_empty() {
-            let models_summary = day
-                .models
-                .iter()
-                .take(3)
-                .map(|(name, count)| format!("{name} ×{count}"))
-                .collect::<Vec<_>>()
-                .join(" · ");
+            let models_summary = format_tooltip_models(&day.models);
             box_el = box_el.child(
                 text(models_summary)
                     .font(CAPTION)
-                    .color(p.muted_foreground),
+                    .color(p.muted_foreground)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap(),
             );
         }
     } else {
@@ -728,5 +754,33 @@ mod tests {
             vec![2024, 2023, 2022, 2021, 2020]
         );
         assert_eq!(visible_years_window(&[], 2026, 0), vec![2026]);
+    }
+
+    #[test]
+    fn tooltip_models_formats_and_summarizes_overflow() {
+        let one = vec![("Logo 700".to_owned(), 2)];
+        assert_eq!(format_tooltip_models(&one), "Logo 700 ×2");
+
+        let three = vec![
+            ("Logo 700".to_owned(), 2),
+            ("Logo 550SX".to_owned(), 1),
+            ("Oxy 3".to_owned(), 1),
+        ];
+        assert_eq!(
+            format_tooltip_models(&three),
+            "Logo 700 ×2 · Logo 550SX ×1 · Oxy 3 ×1"
+        );
+
+        let five = vec![
+            ("Logo 700".to_owned(), 3),
+            ("Logo 550SX".to_owned(), 2),
+            ("Oxy 3".to_owned(), 2),
+            ("Goblin Raw".to_owned(), 1),
+            ("Goosky S2".to_owned(), 1),
+        ];
+        assert_eq!(
+            format_tooltip_models(&five),
+            "Logo 700 ×3 · Logo 550SX ×2 · Oxy 3 ×2 · +2 more"
+        );
     }
 }

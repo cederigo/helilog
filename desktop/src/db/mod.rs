@@ -142,4 +142,41 @@ mod tests {
         let count: i64 = flight::table.count().get_result::<i64>(&mut conn).expect("count");
         assert_eq!(count, 0);
     }
+
+    /// The `20261221000000_model_photos_and_vbar_format` migration normalizes legacy
+    /// `vbar_v2` import rows to `vbar-cloud` and creates the `model_photo` table.
+    #[test]
+    fn migration_normalizes_legacy_vbar_v2_to_vbar_cloud() {
+        use crate::db::schema::import;
+        use diesel::connection::SimpleConnection;
+
+        let db = TempDb::empty("migrate-vbar-format");
+        let mut conn = connect(db.path()).expect("connect");
+        // Apply only the initial schema, insert a legacy `vbar_v2` import row, then run migrations.
+        conn.batch_execute(include_str!("migrations/20261219000000_init/up.sql"))
+            .expect("apply init ddl");
+        diesel::sql_query(
+            "CREATE TABLE __diesel_schema_migrations (version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )
+        .execute(&mut conn)
+        .expect("create diesel migrations table");
+        diesel::sql_query(
+            "INSERT INTO __diesel_schema_migrations (version) VALUES ('20261219000000')",
+        )
+        .execute(&mut conn)
+        .expect("record init migration");
+        diesel::sql_query(
+            "INSERT INTO import (format, raw_data_path, updated_at, status) VALUES ('vbar_v2', '/tmp/2_vbar_v2', '2026-12-20 00:00:00', 'complete')",
+        )
+        .execute(&mut conn)
+        .expect("insert legacy vbar_v2 row");
+        drop(conn);
+
+        let mut migrated = open(db.path()).expect("run pending migrations");
+        let fmt: String = import::table
+            .select(import::format)
+            .first(&mut migrated)
+            .expect("read migrated format");
+        assert_eq!(fmt, "vbar-cloud");
+    }
 }

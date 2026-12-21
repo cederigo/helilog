@@ -11,11 +11,13 @@ use crate::state::{DashboardData, DashboardLoad, DayFlightsLoad, Route, State};
 use crate::ui::activity_heatmap::activity_heatmap_card;
 use crate::ui::button::{Variant, button};
 use crate::ui::card;
-use crate::ui::flight_detail::flight_detail_screen;
+use crate::ui::flight_detail::{flight_detail_screen, flight_model_dropdown_overlay};
 use crate::ui::flight_table::flight_table;
 use crate::ui::flights_list::{flights_list_screen, flights_model_dropdown_overlay};
 use crate::ui::import::import_screen;
-use crate::ui::model_detail::model_detail_screen;
+use crate::ui::model_detail::{
+    model_delete_target_dropdown_overlay, model_detail_screen, model_photo_lightbox_overlay,
+};
 use crate::ui::nav::top_nav;
 use crate::ui::notifications::notification_rail;
 use crate::ui::palette;
@@ -64,6 +66,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if let Some((backdrop, menu)) = flights_model_dropdown_overlay(s, &p) {
         root = root.child(backdrop).child(menu);
+    }
+    if let Some((backdrop, menu)) = flight_model_dropdown_overlay(s, &p) {
+        root = root.child(backdrop).child(menu);
+    }
+    if let Some((backdrop, menu)) = model_delete_target_dropdown_overlay(s, &p) {
+        root = root.child(backdrop).child(menu);
+    }
+    if let Some(lightbox) = model_photo_lightbox_overlay(s, &p) {
+        root = root.child(lightbox);
     }
 
     root

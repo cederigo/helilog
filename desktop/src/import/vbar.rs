@@ -858,7 +858,7 @@ fn annotate_flights_with_batteries(
             match by_flight_no.get(no) {
                 Some(existing) if existing != &battery.name => {
                     eprintln!(
-                        "vbar_v2: flight {no} is claimed by batteries \"{}\" and \"{}\"; keeping \"{}\"",
+                        "vbar-cloud: flight {no} is claimed by batteries \"{}\" and \"{}\"; keeping \"{}\"",
                         existing, battery.name, existing
                     );
                     continue;
@@ -949,7 +949,7 @@ pub fn parse_vbar_dir(
 ) -> Result<ParsedImport, ImportError> {
     if creds.username.trim().is_empty() || creds.password.is_empty() {
         return Err(ImportError::Pipeline(
-            "vbar_v2 requires options.username and options.password".to_owned(),
+            "vbar-cloud requires options.username and options.password".to_owned(),
         ));
     }
     let client = build_client()?;
@@ -998,7 +998,7 @@ pub fn parse_vbar_dir(
         reporter.as_deref_mut(),
     ) {
         eprintln!(
-            "HeliLog: vbar_v2 battery extraction failed, continuing without batteries: {err}"
+            "HeliLog: vbar-cloud battery extraction failed, continuing without batteries: {err}"
         );
         if let Some(reporter) = reporter {
             reporter.warn("Battery data could not be downloaded from VBar Cloud")?;

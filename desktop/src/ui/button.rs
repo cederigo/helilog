@@ -13,6 +13,10 @@ pub enum Variant {
     Outline,
     /// `hover:bg-accent hover:text-accent-foreground` (transparent by default)
     Ghost,
+    /// Solid destructive action (`bg-brand-punch`).
+    Danger,
+    /// Outlined destructive trigger (`text-brand-punch border-brand-punch/50`).
+    OutlineDanger,
 }
 
 /// A `size="sm"` button: `h-9 rounded-md px-3 text-xs font-medium tracking-widest uppercase`.
@@ -20,10 +24,17 @@ pub enum Variant {
 /// Callers attach behavior with [`El::on_press`](rune::El::on_press); the cursor is
 /// already a pointer. Labels are uppercased here (Rune has no `text-transform`).
 pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
-    let (fill, fg, hover) = match variant {
-        Variant::Primary => (p.primary, p.primary_foreground, p.primary_hover),
-        Variant::Outline => (p.background, p.foreground, p.accent),
-        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground, p.accent),
+    let (fill, fg, hover, border) = match variant {
+        Variant::Primary => (p.primary, p.primary_foreground, p.primary_hover, None),
+        Variant::Outline => (p.background, p.foreground, p.accent, Some(p.border)),
+        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground, p.accent, None),
+        Variant::Danger => (p.punch, p.foreground, p.punch.alpha(0.85), None),
+        Variant::OutlineDanger => (
+            p.background,
+            p.punch,
+            p.punch.alpha(0.14),
+            Some(p.punch.alpha(0.45)),
+        ),
     };
     let mut btn = row()
         .h(36.0)
@@ -34,8 +45,8 @@ pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
         .hover_fill(hover)
         .cursor(Cursor::Pointer)
         .child(text(label.to_uppercase()).font(BUTTON).color(fg));
-    if matches!(variant, Variant::Outline) {
-        btn = btn.border(1.0, p.border);
+    if let Some(border_color) = border {
+        btn = btn.border(1.0, border_color);
     }
     btn
 }
@@ -43,10 +54,16 @@ pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
 /// The disabled look of [`button`]: the same shape at half opacity (`disabled:opacity-50`)
 /// with no pointer affordance and no hover — callers simply attach no [`El::on_press`].
 pub fn disabled_button(p: &Palette, label: &str, variant: Variant) -> El {
-    let (fill, fg) = match variant {
-        Variant::Primary => (p.primary.alpha(0.5), p.primary_foreground.alpha(0.5)),
-        Variant::Outline => (p.background, p.foreground.alpha(0.5)),
-        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground.alpha(0.5)),
+    let (fill, fg, border) = match variant {
+        Variant::Primary => (p.primary.alpha(0.5), p.primary_foreground.alpha(0.5), None),
+        Variant::Outline => (p.background, p.foreground.alpha(0.5), Some(p.border)),
+        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground.alpha(0.5), None),
+        Variant::Danger => (p.punch.alpha(0.45), p.foreground.alpha(0.5), None),
+        Variant::OutlineDanger => (
+            p.background,
+            p.punch.alpha(0.45),
+            Some(p.punch.alpha(0.25)),
+        ),
     };
     let mut btn = row()
         .h(36.0)
@@ -55,8 +72,8 @@ pub fn disabled_button(p: &Palette, label: &str, variant: Variant) -> El {
         .radius(theme::RADIUS_CONTROL)
         .fill(fill)
         .child(text(label.to_uppercase()).font(BUTTON).color(fg));
-    if matches!(variant, Variant::Outline) {
-        btn = btn.border(1.0, p.border);
+    if let Some(border_color) = border {
+        btn = btn.border(1.0, border_color);
     }
     btn
 }

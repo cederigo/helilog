@@ -684,6 +684,45 @@ pub fn merge_flights(conn: &mut SqliteConnection, ids: &[i64]) -> Result<i64, Db
     Ok(survivor_id)
 }
 
+/// Reassign `flight_id` to `target_model_id`, keeping its telemetry points and
+/// aggregate metrics intact. Fails if either the flight or target model does not exist.
+pub fn reassign_model(
+    conn: &mut SqliteConnection,
+    flight_id: i64,
+    target_model_id: i64,
+) -> Result<(), DbError> {
+    conn.immediate_transaction::<(), DbError, _>(|tx| {
+        let current_model_id = flight::table
+            .filter(flight::id.eq(flight_id))
+            .select(flight::model_id)
+            .first::<i64>(tx)
+            .optional()?;
+        let Some(current_model_id) = current_model_id else {
+            return Err(DbError(format!("Flight {flight_id} not found")));
+        };
+
+        let target_exists = model::table
+            .filter(model::id.eq(target_model_id))
+            .select(model::id)
+            .first::<i64>(tx)
+            .optional()?
+            .is_some();
+        if !target_exists {
+            return Err(DbError(format!("Model {target_model_id} not found")));
+        }
+
+        if current_model_id == target_model_id {
+            return Ok(());
+        }
+
+        let now = Utc::now().naive_utc();
+        diesel::update(flight::table.filter(flight::id.eq(flight_id)))
+            .set((flight::model_id.eq(target_model_id), flight::updated_at.eq(now)))
+            .execute(tx)?;
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,5 +1050,31 @@ mod tests {
         let empty = find_by_local_date(conn, NaiveDate::from_ymd_opt(2026, 6, 10).unwrap())
             .expect("empty day");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn reassign_model_moves_flight_and_keeps_telemetry() {
+        let db = TempDb::new("flights-reassign-model");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Logo 700");
+        insert_model(conn, 2, "Oxy 3");
+        insert_flight(conn, 1, 10, day(5), 300, Some(2200.0), None);
+        insert_point(conn, 10, day(5), 25.0, 48.0, 100.0, 2100, 75, 40.0);
+
+        reassign_model(conn, 10, 2).expect("reassign to model 2");
+
+        let (detail, telemetry) = find_detail(conn, 10).expect("detail").expect("exists");
+        assert_eq!(detail.model_id, 2);
+        assert_eq!(detail.model, ModelRef { id: 2, name: "Oxy 3".into() });
+        assert_eq!(telemetry.len(), 1);
+        assert!(find_by_model(conn, 1).expect("old model").is_empty());
+        assert_eq!(find_by_model(conn, 2).expect("new model").len(), 1);
+
+        // No-op reassign to the same model succeeds.
+        reassign_model(conn, 10, 2).expect("same model no-op");
+
+        // Missing flight or target model returns an error.
+        assert!(reassign_model(conn, 999, 2).is_err());
+        assert!(reassign_model(conn, 10, 999).is_err());
     }
 }

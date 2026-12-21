@@ -56,6 +56,12 @@ impl Config {
         self.data_dir.join("imports")
     }
 
+    /// `<data_dir>/model_photos` — where uploaded model photos are stored
+    /// (`<model_id>_<unique>.<ext>`).
+    pub fn model_photos_dir(&self) -> PathBuf {
+        self.data_dir.join("model_photos")
+    }
+
     /// Load config from the resolved `data_dir` (`HELILOG_DATA_DIR` if set and
     /// non-empty, otherwise the OS config dir), falling back to defaults on any error.
     pub fn load() -> Self {

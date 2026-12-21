@@ -20,7 +20,7 @@ use helilog_desktop::config::{Config, default_data_dir};
 use helilog_desktop::db::{
     self,
     imports::ImportStatus,
-    schema::{battery, flight, flight_telemetry_point, import, model},
+    schema::{battery, flight, flight_telemetry_point, import, model, model_photo},
 };
 
 /// Schema file this tool regenerates, relative to the crate root.
@@ -152,6 +152,8 @@ fn seed(args: &[String]) -> Result<(), String> {
     let config = Config::for_data_dir(data_dir.clone());
     std::fs::create_dir_all(config.imports_dir())
         .map_err(|err| format!("create imports dir: {err}"))?;
+    std::fs::create_dir_all(config.model_photos_dir())
+        .map_err(|err| format!("create model photos dir: {err}"))?;
     let mut conn = db::open(&config.db_path).map_err(|err| format!("open db: {err}"))?;
 
     let existing_flights: i64 = flight::table
@@ -165,17 +167,21 @@ fn seed(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    seed_fixture(&mut conn, &config.imports_dir())
+    seed_fixture(&mut conn, &config.imports_dir(), &config.model_photos_dir())
         .map_err(|err| format!("insert fixture rows: {err}"))?;
     println!("seeded {}", config.db_path.display());
     Ok(())
 }
 
-fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), diesel::result::Error> {
+fn seed_fixture(
+    conn: &mut SqliteConnection,
+    imports_dir: &Path,
+    photos_dir: &Path,
+) -> Result<(), diesel::result::Error> {
     let now = Utc::now().naive_utc();
     let complete_dir = imports_dir.join("1_edgetx").to_string_lossy().into_owned();
-    let error_dir = imports_dir.join("2_vbar_v2").to_string_lossy().into_owned();
-    let stopped_dir = imports_dir.join("3_edgetx").to_string_lossy().into_owned();
+    let error_dir = imports_dir.join("2_vbar-cloud").to_string_lossy().into_owned();
+    let stopped_dir = imports_dir.join("3_vbar-cloud").to_string_lossy().into_owned();
 
     conn.transaction(|conn| {
         let complete_id: i64 = diesel::insert_into(import::table)
@@ -194,7 +200,7 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
 
         let _error_id: i64 = diesel::insert_into(import::table)
             .values((
-                import::format.eq("vbar_v2"),
+                import::format.eq("vbar-cloud"),
                 import::description.eq(Some("VBar Cloud sync")),
                 import::raw_data_path.eq(&error_dir),
                 import::created_at.eq(now - TimeDelta::hours(12)),
@@ -208,7 +214,7 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
 
         let _stopped_id: i64 = diesel::insert_into(import::table)
             .values((
-                import::format.eq("vbar_v2"),
+                import::format.eq("vbar-cloud"),
                 import::description.eq(None::<&str>),
                 import::raw_data_path.eq(&stopped_dir),
                 import::created_at.eq(now - TimeDelta::hours(2)),
@@ -255,6 +261,47 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
             ))
             .returning(model::id)
             .get_result(conn)?;
+
+        let goblin_raw: i64 = diesel::insert_into(model::table)
+            .values((
+                model::name.eq("Goblin Raw 700"),
+                model::maintenance_interval.eq(Some(25.0)),
+                model::import_id.eq(Some(complete_id)),
+                model::created_at.eq(now),
+                model::updated_at.eq(now),
+            ))
+            .returning(model::id)
+            .get_result(conn)?;
+
+        let goosky_s2: i64 = diesel::insert_into(model::table)
+            .values((
+                model::name.eq("Goosky S2"),
+                model::maintenance_interval.eq(None::<f64>),
+                model::import_id.eq(Some(complete_id)),
+                model::created_at.eq(now),
+                model::updated_at.eq(now),
+            ))
+            .returning(model::id)
+            .get_result(conn)?;
+
+        // Seed sample model photos on Logo 700 so the Model Detail photo gallery and
+        // lightbox can be visually inspected immediately on seeded data.
+        let sample_photos = [
+            ("seed_logo700_canopy.bmp", "Logo700_field.bmp", [0xc4u8, 0xfa, 0x00], [0x14, 0x18, 0x1f]),
+            ("seed_logo700_bench.bmp", "Logo700_bench.bmp", [0x29u8, 0xa8, 0xe0], [0x12, 0x14, 0x1a]),
+        ];
+        for (filename, original_name, accent, base) in sample_photos {
+            let bmp = make_sample_bmp(160, 108, accent, base);
+            let _ = std::fs::write(photos_dir.join(filename), bmp);
+            diesel::insert_into(model_photo::table)
+                .values((
+                    model_photo::model_id.eq(logo700),
+                    model_photo::filename.eq(filename),
+                    model_photo::original_name.eq(original_name),
+                    model_photo::created_at.eq(now),
+                ))
+                .execute(conn)?;
+        }
 
         let pack_a: i64 = diesel::insert_into(battery::table)
             .values((
@@ -381,6 +428,8 @@ fn seed_fixture(conn: &mut SqliteConnection, imports_dir: &Path) -> Result<(), d
             (logo700, Some(pack_a), 330i64, 2200i64, 3920.0f64, 3380.0f64),
             (logo550, Some(pack_b), 355i64, 2420i64, 2140.0f64, 2810.0f64),
             (oxy3, Some(pack_c), 245i64, 3380i64, 880.0f64, 1140.0f64),
+            (goblin_raw, Some(pack_a), 315i64, 2150i64, 4180.0f64, 3620.0f64),
+            (goosky_s2, Some(pack_c), 210i64, 4200i64, 310.0f64, 520.0f64),
         ];
         for (idx, &(days_ago, count)) in activity_sessions.iter().enumerate() {
             let day_base = now - TimeDelta::days(days_ago);
@@ -484,4 +533,49 @@ fn source_path(path: &Path) -> Result<String, String> {
     path.to_str()
         .map(str::to_owned)
         .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))
+}
+
+/// Generate a minimal valid 24-bit uncompressed BMP image with a crisp geometric
+/// gradient so seeded model photos render cleanly in Rune without external assets.
+fn make_sample_bmp(width: u32, height: u32, accent_rgb: [u8; 3], base_rgb: [u8; 3]) -> Vec<u8> {
+    let row_stride = (width * 3).div_ceil(4) * 4;
+    let pixel_bytes = row_stride * height;
+    let file_size = 54 + pixel_bytes;
+    let mut buf = Vec::with_capacity(file_size as usize);
+
+    // BITMAPFILEHEADER (14 bytes)
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes)
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(width as i32).to_le_bytes());
+    buf.extend_from_slice(&(height as i32).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&24u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&pixel_bytes.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad = (row_stride - width * 3) as usize;
+    for y in 0..height {
+        let fy = y as f32 / height.max(1) as f32;
+        for x in 0..width {
+            let fx = x as f32 / width.max(1) as f32;
+            let stripe = ((fx * 0.65 + fy * 0.35 - 0.5).abs() < 0.08) as u8;
+            let t = if stripe == 1 { 0.85 } else { (fx * 0.35 + fy * 0.25).clamp(0.0, 0.45) };
+            let r = (base_rgb[0] as f32 * (1.0 - t) + accent_rgb[0] as f32 * t) as u8;
+            let g = (base_rgb[1] as f32 * (1.0 - t) + accent_rgb[1] as f32 * t) as u8;
+            let b = (base_rgb[2] as f32 * (1.0 - t) + accent_rgb[2] as f32 * t) as u8;
+            // BMP stores BGR bottom-up.
+            buf.extend_from_slice(&[b, g, r]);
+        }
+        buf.extend(std::iter::repeat_n(0u8, pad));
+    }
+    buf
 }
