@@ -135,7 +135,7 @@ mod tests {
         fs::write(
             dir.join("config.toml"),
             format!(
-                "api_base_url = \"http://localhost:3000\"\ndb_path = \"{}\"\n",
+                "api_base_url = \"http://localhost:3000\"\ndb_path = '{}'\n",
                 custom_db.display()
             ),
         )

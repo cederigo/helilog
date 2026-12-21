@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! HeliLog desktop binary entry point. See [`helilog_desktop`] for the library
 //! modules (`config`, `db`, `import`, `state`, `ui`, `view`).
