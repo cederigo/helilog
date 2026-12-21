@@ -109,7 +109,10 @@ Files emitted on each publish:
   scroll positions, and springs preserved) and emit a new `rune-hot-pixels` generation.
 - **structural edits** (new struct/type, signature, import, trait impl, dependency changes)
   trigger an automatic rebuild + relaunch and republish.
-- Always open and inspect `$SNAP_DIR/desktop.png` after each incremented generation.
+- Prefer reading `$SNAP_DIR/desktop.json` (and `rune-hot-pixels` stdout / DB / stderr) during
+  intermediate steps to verify state, text, and navigation. Open and inspect `$SNAP_DIR/desktop.png`
+  only for visual verification (layout, styling, clipping, contrast, z-order, charts) and final
+  sign-off on affected screens — not after every generation.
 
 ### 5. Drive screens headlessly (`--hot-control`)
 

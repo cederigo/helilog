@@ -64,7 +64,11 @@ Key reminders:
   bump `id` and send `{"id":N,"step":0.2}` to sample live state, and check stderr/DB for liveness.
 - **Clean up `dx serve`:** sending `{"id":N,"quit":true}` exits the app binary only; `dx serve`
   stays bound to port `18745` until terminated.
-- **Never assume compiling code renders correctly** — always inspect the PNG.
+- **Use PNGs for visual verification only:** during iteration (driving flows, checking text,
+  state transitions, or bounds), read the sibling `.json` tree (`desktop.json`), `rune-hot-pixels`
+  stdout, `cargo test`, or DB/stderr instead of opening the PNG on every step. Inspect the PNG
+  only when verifying visual rendering (layout, styling, contrast, clipping, z-order, custom
+  charts/graphics) and for final sign-off on affected screens before finishing.
 
 ## Coding Standards (Rust / `desktop/`)
 
