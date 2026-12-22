@@ -86,29 +86,87 @@ const SERIES: [SeriesSpec; SERIES_COUNT] = [
     },
 ];
 
-/// Full Telemetry card (hidden when `points` is empty, matching the web component).
+/// Full Telemetry card (hidden when `points` is empty, matching the web component),
+/// optionally displaying peak current & minimum voltage inline in the card header.
 pub fn telemetry_chart_card(
     p: &Palette,
     points: &Arc<Vec<TelemetryPoint>>,
     chart: &TelemetryChartState,
+    max_current: Option<f64>,
+    min_voltage: Option<f64>,
 ) -> Option<El> {
     if points.is_empty() {
         return None;
     }
 
-    let reset_action = chart.is_zoomed().then(|| {
-        text("Reset zoom")
-            .key("chart-reset-zoom")
-            .font(CAPTION)
-            .color(p.sky)
-            .cursor(Cursor::Pointer)
-            .on_press(|s: &mut State| s.flight_chart.reset_zoom())
-    });
+    let mut header = row()
+        .w_full()
+        .px(24.0)
+        .pt(16.0)
+        .pb(8.0)
+        .center_y()
+        .gap(16.0)
+        .child(
+            text("TELEMETRY")
+                .font(theme::SECTION)
+                .color(p.muted_foreground),
+        );
+
+    if max_current.is_some() || min_voltage.is_some() {
+        header = header.child(el().w(1.0).h(14.0).fill(p.border));
+        if max_current.is_some() {
+            header = header.child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text("PEAK CURRENT")
+                            .font(theme::SECTION)
+                            .color(p.muted_foreground),
+                    )
+                    .child(
+                        text(format::current(max_current))
+                            .font(CAPTION_NUM)
+                            .color(p.foreground),
+                    ),
+            );
+        }
+        if min_voltage.is_some() {
+            header = header.child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text("MIN VOLTAGE")
+                            .font(theme::SECTION)
+                            .color(p.muted_foreground),
+                    )
+                    .child(
+                        text(format::voltage(min_voltage))
+                            .font(CAPTION_NUM)
+                            .color(p.foreground),
+                    ),
+            );
+        }
+    }
+
+    header = header.child(spacer());
+
+    if chart.is_zoomed() {
+        header = header.child(
+            text("Reset zoom")
+                .key("chart-reset-zoom")
+                .font(CAPTION)
+                .color(p.sky)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| s.flight_chart.reset_zoom()),
+        );
+    }
 
     Some(
         card::card(p, false)
             .key("telemetry-card")
-            .child(card::card_header(p, "Telemetry", reset_action))
+            .child(header)
             .child(
                 col()
                     .w_full()

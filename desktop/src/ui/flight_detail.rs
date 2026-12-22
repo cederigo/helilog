@@ -1,26 +1,27 @@
-//! Flight detail screen — port of `apps/frontend/src/components/FlightDetail.tsx`:
-//! header ("← Back", "Flight @ <timestamp>", conditional "Merge with previous" action
-//! with inline two-step confirmation), 2-column Flight Details card, and the
-//! interactive multi-series Telemetry chart card.
+//! Flight detail screen — matching Model Detail's top bar (`← BACK` + `⚙ SETTINGS`),
+//! 220px editorial cover-photo hero banner (`Flight #N` + calm date bottom-left,
+//! matching model / cell / battery pills bottom-right), 4-card KPI strip, Telemetry
+//! chart with inline electrical peaks, and slide-over Flight Settings drawer.
 
 use rune::{Align, Color, Cursor, El, ScrollSpec, Side, TextStyle, col, el, row, spacer, text};
 
-use crate::db::flights::FlightDetail;
 use crate::format;
 use crate::state::{FlightDetailData, FlightDetailLoad, Route, State};
 use crate::ui::button::{Variant, button, disabled_button};
-use crate::ui::card;
+use crate::ui::detail_chrome::{
+    HERO_TITLE, banner_pill, cover_hero_banner, detail_top_bar, drawer_divider,
+    drawer_section_label, kpi_card, settings_drawer_overlay,
+};
 use crate::ui::telemetry_chart::telemetry_chart_card;
-use crate::ui::theme::{self, BODY, BODY_BOLD, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
+use crate::ui::theme::{self, BODY, BODY_MEDIUM, CAPTION, PARAGRAPH, Palette};
 
-/// Key of the model reassignment trigger (anchored by [`flight_model_dropdown_overlay`]).
+/// Key of the Assigned Model select trigger inside Flight Settings (anchored by
+/// [`flight_model_dropdown_overlay`]).
 const FLIGHT_MODEL_PICKER_KEY: &str = "flight-model-picker";
 
-/// `@ <timestamp>` subtitle next to the `Flight` H1 (`text-lg font-normal text-muted-foreground`).
-const TIMESTAMP_SUB: TextStyle = TextStyle::new(18.0, 400.0);
-
-/// `<dt>` label in the Flight Details card (`text-xs uppercase tracking-widest`).
-const DETAIL_LABEL: TextStyle = TextStyle::new(12.0, 400.0).tracking(1.2);
+/// Calm tabular timestamp subtitle sitting directly below `Flight #N` on the hero banner,
+/// matching Model Detail's `CAPTION` subtitle treatment.
+const BANNER_DATE: TextStyle = CAPTION.features("'tnum' 1");
 
 /// Top-level Flight Detail screen.
 pub fn flight_detail_screen(s: &State, p: &Palette) -> El {
@@ -43,7 +44,7 @@ pub fn flight_detail_screen(s: &State, p: &Palette) -> El {
     }
 }
 
-fn centered_note(message: &str, color: rune::Color) -> El {
+fn centered_note(message: &str, color: Color) -> El {
     row()
         .w_full()
         .py(48.0)
@@ -54,261 +55,282 @@ fn centered_note(message: &str, color: rune::Color) -> El {
 fn flight_detail_ready(s: &State, data: &FlightDetailData, p: &Palette) -> El {
     let flight = &data.flight;
 
-    let mut header = row()
-        .key("flight-detail-header")
+    let top_bar = detail_top_bar(
+        p,
+        "flight-back",
+        |s: &mut State| s.flight_detail_back(),
+        "flight-settings-open",
+        data.merge_into_id.is_some(),
+        |s: &mut State| s.open_flight_settings(),
+    )
+    .key("flight-detail-header");
+
+    let mut page = col()
         .w_full()
-        .center_y()
         .gap(16.0)
-        .child(
-            button(p, "← Back", Variant::Ghost)
-                .key("flight-back")
-                .on_press(|s: &mut State| s.flight_detail_back()),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(16.0)
-                .child(text("Flight").font(H1).color(p.foreground))
-                .child(
-                    text(format!("@ {}", format::timestamp(flight.date)))
-                        .font(TIMESTAMP_SUB)
-                        .color(p.muted_foreground),
-                ),
-        );
+        .child(top_bar)
+        .child(hero_banner(data, p))
+        .child(kpi_strip(data, p));
 
-    if data.merge_into_id.is_some() {
-        let merge_btn = if s.merge_busy {
-            disabled_button(p, "Merging…", Variant::Outline).key("merge-previous")
-        } else {
-            button(p, "Merge with previous", Variant::Outline)
-                .key("merge-previous")
-                .on_press(|s: &mut State| s.confirm_merge = !s.confirm_merge)
-        };
-        header = header.child(spacer()).child(merge_btn);
+    if let Some(chart_card) = telemetry_chart_card(
+        p,
+        &data.telemetry,
+        &s.flight_chart,
+        flight.max_current,
+        flight.min_voltage,
+    ) {
+        page = page.child(chart_card);
     }
 
-    let mut children = vec![header];
-
-    // Inline two-step confirmation replacing the web's `window.confirm(...)`.
-    if s.confirm_merge && data.merge_into_id.is_some() {
-        children.push(merge_confirm_banner(s, p).key("merge-confirm-banner"));
-    }
-
-    if let Some(err) = &s.merge_error {
-        children.push(
-            text(err.clone())
-                .font(BODY)
-                .color(p.punch)
-                .key("merge-error"),
-        );
-    }
-
-    if let Some(err) = &s.flight_reassign_error {
-        children.push(
-            text(err.clone())
-                .font(BODY)
-                .color(p.punch)
-                .key("flight-reassign-error"),
-        );
-    }
-
-    children.push(details_card(s, flight, data.models.len() > 1, p).key("flight-details-card"));
-
-    if let Some(chart_card) = telemetry_chart_card(p, &data.telemetry, &s.flight_chart) {
-        children.push(chart_card);
-    }
-
-    col().w_full().gap(24.0).children(children)
+    page
 }
 
-fn merge_confirm_banner(s: &State, p: &Palette) -> El {
-    let confirm_btn = if s.merge_busy {
-        disabled_button(p, "Merging…", Variant::Primary).key("confirm-merge")
+fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
+    let flight = &data.flight;
+    let has_cover = data.cover_image.is_some();
+
+    let date_color = if has_cover {
+        p.foreground.alpha(0.82)
     } else {
-        button(p, "Confirm merge", Variant::Primary)
-            .key("confirm-merge")
-            .on_press(|s: &mut State| s.merge_with_previous())
+        p.muted_foreground
     };
-    col()
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .gap(12.0)
-        .radius(theme::RADIUS_CARD)
-        .fill(p.card)
-        .border(1.0, p.sky.alpha(0.6))
+
+    let bottom_left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
         .child(
-            text("Merge with previous flight?")
-                .font(BODY_BOLD)
+            text(format!("Flight #{}", data.flight_number))
+                .key("flight-hero-title")
+                .font(HERO_TITLE)
                 .color(p.foreground),
         )
         .child(
-            text(
-                "This looks like the second half of the previous flight (same battery, brief motor-off pause). Merge them into one flight?",
-            )
-            .font(BODY)
-            .color(p.muted_foreground)
-            .wrap(),
-        )
-        .child(
-            row()
-                .gap(8.0)
-                .child(confirm_btn)
-                .child(
-                    button(p, "Cancel", Variant::Ghost)
-                        .key("cancel-merge")
-                        .on_press(|s: &mut State| s.confirm_merge = false),
-                ),
-        )
-}
+            text(format::flight_banner_timestamp(flight.date))
+                .key("flight-hero-date")
+                .font(BANNER_DATE)
+                .color(date_color),
+        );
 
-fn details_card(s: &State, flight: &FlightDetail, can_reassign: bool, p: &Palette) -> El {
     let model_name = if flight.model.name.is_empty() {
         format!("Model #{}", flight.model_id)
     } else {
         flight.model.name.clone()
     };
-
-    let battery_val: El = match &flight.battery {
-        Some(bat) => text(format!("{} ({} mAh · {}S)", bat.name, bat.capacity, bat.cells))
-            .font(BODY_MEDIUM)
-            .color(p.sky)
-            .cursor(Cursor::Pointer)
-            .key("flight-battery-link")
-            .on_press(|s: &mut State| s.route = Route::Batteries),
-        None => value_text(p, "—"),
-    };
-
     let model_id = flight.model_id;
-    let model_link = text(model_name)
-        .font(BODY_MEDIUM)
-        .color(p.sky)
-        .cursor(Cursor::Pointer)
-        .key("flight-model-link")
-        .on_press(move |s: &mut State| s.open_model_detail(model_id));
 
-    let model_val: El = if can_reassign {
-        let picker_label = if s.flight_reassign_busy {
-            "Saving…".to_owned()
-        } else {
-            let chevron = if s.flight_model_menu_open { "▴" } else { "▾" };
-            format!("Change {chevron}")
-        };
-        let border_color = if s.flight_model_menu_open { p.sky } else { p.border };
-        let mut picker = row()
-            .key(FLIGHT_MODEL_PICKER_KEY)
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .radius(theme::RADIUS_CONTROL)
-            .fill(p.background)
-            .border(1.0, border_color)
-            .child(
-                text(picker_label)
-                    .font(CAPTION)
-                    .color(if s.flight_reassign_busy {
-                        p.muted_foreground
-                    } else {
-                        p.foreground
-                    }),
-            );
-        if !s.flight_reassign_busy {
-            picker = picker
-                .hover_fill(p.row_hover)
-                .hover_border(p.sky)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut State| {
-                    s.flight_model_menu_open = !s.flight_model_menu_open;
-                });
-        }
-        row().center_y().gap(10.0).child(model_link).child(picker)
+    let mut pills = row().center_y().gap(8.0).child(
+        banner_pill(p, model_name, p.sky, true)
+            .key("flight-model-link")
+            .on_press(move |s: &mut State| s.open_model_detail(model_id)),
+    );
+
+    if let Some(cells) = flight.cells_detected {
+        pills = pills.child(
+            banner_pill(p, format::cells(Some(cells)), p.foreground, false)
+                .key("flight-cells-pill"),
+        );
+    }
+
+    if let Some(bat) = &flight.battery {
+        let label = format!("{} ({} mAh)", bat.name, bat.capacity);
+        pills = pills.child(
+            banner_pill(p, label, p.sky, true)
+                .key("flight-battery-link")
+                .on_press(|s: &mut State| s.route = Route::Batteries),
+        );
+    }
+
+    cover_hero_banner(
+        p,
+        "flight-hero-banner",
+        data.cover_image.as_ref(),
+        p.sky,
+        bottom_left,
+        Some(pills),
+    )
+}
+
+fn kpi_strip(data: &FlightDetailData, p: &Palette) -> El {
+    let flight = &data.flight;
+    let charge_accent = if flight.charge_used.is_some() {
+        p.neon
     } else {
-        model_link
+        p.border
     };
 
-    let grid_rows = col()
+    row()
+        .key("flight-kpi-strip")
         .w_full()
-        .px(24.0)
-        .pb(24.0)
-        .gap(12.0)
-        .child(detail_pair(
-            detail_item(p, "Date", value_text(p, &format::timestamp(flight.date))),
-            detail_item(p, "Duration", value_text(p, &format::duration(flight.duration))),
+        .gap(theme::GAP)
+        .child(kpi_card(
+            p,
+            "flight-kpi-duration",
+            "Duration",
+            format::duration(flight.duration),
+            None,
+            p.sky,
         ))
-        .child(detail_pair(
-            detail_item(p, "Model", model_val),
-            detail_item(
-                p,
-                "Cells (detected)",
-                value_text(p, &format::cells(flight.cells_detected)),
-            ),
+        .child(kpi_card(
+            p,
+            "flight-kpi-rpm",
+            "Max RPM",
+            format::rpm(flight.max_rpm),
+            None,
+            p.sky,
         ))
-        .child(detail_pair(
-            detail_item(p, "Max RPM", value_text(p, &format::rpm(flight.max_rpm))),
-            detail_item(p, "Max Power", value_text(p, &format::power(flight.max_power))),
+        .child(kpi_card(
+            p,
+            "flight-kpi-power",
+            "Max Power",
+            format::power(flight.max_power),
+            None,
+            p.sky,
         ))
-        .child(detail_pair(
-            detail_item(
-                p,
-                "Max Current",
-                value_text(p, &format::current(flight.max_current)),
-            ),
-            detail_item(
-                p,
-                "Min Voltage",
-                value_text(p, &format::voltage(flight.min_voltage)),
-            ),
+        .child(kpi_card(
+            p,
+            "flight-kpi-charge",
+            "Charge Used",
+            format::charge(flight.charge_used),
+            None,
+            charge_accent,
         ))
-        .child(detail_pair(
-            detail_item(
-                p,
-                "Charge Used",
-                value_text(p, &format::charge(flight.charge_used)),
-            ),
-            detail_item(p, "Battery", battery_val),
-        ));
-
-    card::card(p, false)
-        .child(
-            row()
-                .w_full()
-                .px(24.0)
-                .pt(20.0)
-                .pb(24.0)
-                .child(text("FLIGHT DETAILS").font(SECTION).color(p.muted_foreground)),
-        )
-        .child(grid_rows)
 }
 
-fn detail_pair(left: El, right: El) -> El {
-    row().w_full().gap(32.0).child(left).child(right)
-}
+// ---------------------------------------------------------------------------
+// Root-mounted Flight Settings Slide-Over Drawer
+// ---------------------------------------------------------------------------
 
-fn detail_item(p: &Palette, label: &str, value: El) -> El {
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(label.to_uppercase())
-                .font(DETAIL_LABEL)
-                .color(p.muted_foreground),
-        )
-        .child(value)
-}
-
-fn value_text(p: &Palette, value: &str) -> El {
-    text(value.to_owned()).font(BODY_MEDIUM).color(p.foreground)
-}
-
-/// Root-mounted overlay for assigning a flight to another model on the Flight Detail screen.
-pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)> {
-    if !matches!(s.route, Route::FlightDetail(_)) || !s.flight_model_menu_open {
+/// Right-hand slide-over Flight Settings drawer for infrequent actions:
+/// reassigning the flight to another model and merging with a preceding continuation flight.
+pub fn flight_settings_drawer_overlay(s: &State, p: &Palette) -> Option<El> {
+    if !matches!(s.route, Route::FlightDetail(_)) || !s.flight_settings_open {
         return None;
     }
     let FlightDetailLoad::Ready(data) = &s.flight_detail else {
         return None;
     };
+
+    let body = col()
+        .w_full()
+        .gap(20.0)
+        .child(drawer_model_section(s, data, p))
+        .child(drawer_divider(p))
+        .child(drawer_merge_section(s, data, p));
+
+    Some(settings_drawer_overlay(
+        p,
+        "flight-settings-backdrop",
+        "flight-settings-drawer",
+        "flight-settings-close",
+        "Flight Settings",
+        |s: &mut State| s.close_flight_settings(),
+        body,
+    ))
+}
+
+fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
+    let selected_id = s.flight_reassign_target_id.unwrap_or(data.flight.model_id);
+    let selected_name = data
+        .models
+        .iter()
+        .find(|m| m.id == selected_id)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| data.flight.model.name.clone());
+
+    let can_pick = data.models.len() > 1 && !s.flight_reassign_busy;
+    let chevron = if s.flight_model_menu_open { "▴" } else { "▾" };
+    let picker_border = if s.flight_model_menu_open {
+        p.sky
+    } else {
+        p.border
+    };
+
+    let mut picker = row()
+        .key(FLIGHT_MODEL_PICKER_KEY)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(p.background)
+        .border(1.0, picker_border)
+        .radius(theme::RADIUS_CONTROL)
+        .child(text(selected_name).font(BODY).color(p.foreground))
+        .child(spacer())
+        .child(text(chevron).font(CAPTION).color(p.muted_foreground));
+
+    if can_pick {
+        picker = picker
+            .hover_fill(p.row_hover)
+            .hover_border(p.sky)
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut State| {
+                s.flight_model_menu_open = !s.flight_model_menu_open;
+            });
+    } else {
+        picker = picker.opacity(0.6);
+    }
+
+    let save_btn = if s.flight_reassign_busy {
+        disabled_button(p, "Saving…", Variant::Primary).key("flight-model-save")
+    } else if s.flight_reassign_can_submit() {
+        button(p, "Save", Variant::Primary)
+            .key("flight-model-save")
+            .on_press(|s: &mut State| s.submit_flight_reassign())
+    } else {
+        disabled_button(p, "Save", Variant::Primary).key("flight-model-save")
+    };
+
+    let mut section = col()
+        .key("flight-drawer-model-section")
+        .w_full()
+        .gap(8.0)
+        .child(drawer_section_label("Assigned Model", p.muted_foreground))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(picker)
+                .child(save_btn),
+        )
+        .child(
+            text("Reassign this flight if it was logged under a different model.")
+                .font(CAPTION)
+                .color(p.muted_foreground)
+                .wrap(),
+        );
+
+    if let Some(err) = &s.flight_reassign_error {
+        section = section.child(
+            text(err.clone())
+                .key("flight-reassign-error")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
+    }
+
+    section
+}
+
+/// Root-mounted select dropdown overlay for choosing the Assigned Model inside
+/// Flight Settings (mounted above the drawer in `view.rs`).
+pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)> {
+    if !matches!(s.route, Route::FlightDetail(_))
+        || !s.flight_settings_open
+        || !s.flight_model_menu_open
+    {
+        return None;
+    }
+    let FlightDetailLoad::Ready(data) = &s.flight_detail else {
+        return None;
+    };
+    if data.models.is_empty() {
+        return None;
+    }
 
     let backdrop = el()
         .key("flight-model-backdrop")
@@ -317,11 +339,11 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
         .anchored_backdrop(FLIGHT_MODEL_PICKER_KEY)
         .on_background_press(|s: &mut State| s.flight_model_menu_open = false);
 
-    let current_id = data.flight.model_id;
+    let selected_id = s.flight_reassign_target_id.unwrap_or(data.flight.model_id);
     let mut list = col().w_full().shrink().min_h(0.0).scroll(ScrollSpec::default());
     for model in &data.models {
         let model_id = model.id;
-        let selected = model_id == current_id;
+        let selected = model_id == selected_id;
         let check = if selected { "✓" } else { "" };
         list = list.child(
             row()
@@ -334,7 +356,7 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
                 .fill(Color::TRANSPARENT)
                 .hover_fill(p.row_hover)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| s.reassign_flight_model(model_id))
+                .on_press(move |s: &mut State| s.set_flight_reassign_target(model_id))
                 .child(text(check).font(CAPTION).color(p.sky).w(12.0))
                 .child(
                     text(model.name.clone())
@@ -346,9 +368,9 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
 
     let menu = col()
         .key("flight-model-menu")
-        .min_w(200.0)
+        .min_w(220.0)
         .max_w(320.0)
-        .max_h(320.0)
+        .max_h(280.0)
         .py(4.0)
         .fill(p.card)
         .border(1.0, p.border)
@@ -358,4 +380,82 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
         .child(list);
 
     Some((backdrop, menu))
+}
+
+fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
+    let mut section = col()
+        .key("flight-drawer-merge-section")
+        .w_full()
+        .gap(10.0);
+
+    if data.merge_into_id.is_some() {
+        section = section
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(p.sky))
+                    .child(drawer_section_label(
+                        "Merge With Previous Flight",
+                        p.foreground,
+                    )),
+            )
+            .child(
+                text("This looks like the second half of the previous flight (same battery, brief motor-off pause). Merge them into one flight?")
+                    .font(CAPTION)
+                    .color(p.muted_foreground)
+                    .wrap(),
+            );
+
+        if s.confirm_merge {
+            let confirm_btn = if s.merge_busy {
+                disabled_button(p, "Merging…", Variant::Primary).key("confirm-merge")
+            } else {
+                button(p, "Confirm merge", Variant::Primary)
+                    .key("confirm-merge")
+                    .on_press(|s: &mut State| s.merge_with_previous())
+            };
+            section = section.child(
+                row()
+                    .gap(8.0)
+                    .pt(2.0)
+                    .child(confirm_btn)
+                    .child(
+                        button(p, "Cancel", Variant::Ghost)
+                            .key("cancel-merge")
+                            .on_press(|s: &mut State| s.confirm_merge = false),
+                    ),
+            );
+        } else {
+            let trigger = if s.merge_busy {
+                disabled_button(p, "Merging…", Variant::Outline).key("merge-previous")
+            } else {
+                button(p, "Merge with previous…", Variant::Outline)
+                    .key("merge-previous")
+                    .on_press(|s: &mut State| s.confirm_merge = true)
+            };
+            section = section.child(row().pt(2.0).child(trigger));
+        }
+    } else {
+        section = section
+            .child(drawer_section_label("Merge Flight", p.muted_foreground))
+            .child(
+                text("No preceding continuation flight detected.")
+                    .font(CAPTION)
+                    .color(p.muted_foreground)
+                    .wrap(),
+            );
+    }
+
+    if let Some(err) = &s.merge_error {
+        section = section.child(
+            text(err.clone())
+                .key("merge-error")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
+    }
+
+    section
 }

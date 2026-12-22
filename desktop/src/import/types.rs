@@ -60,10 +60,14 @@ pub struct ParsedFlight {
     pub telemetry: Vec<ParsedTelemetryPoint>,
     /// Links to [`ParsedBattery::name`] when the source names a pack.
     pub battery_name: Option<String>,
-    /// The source's own flight identifier (VBar Cloud: `"F<flightno>"`), used only
-    /// as the join key between a battery's flight list and its flights. Never
-    /// persisted; `None` for sources without such an id (EdgeTX).
+    /// The source's own flight identifier (VBar Cloud: `"F<flightno>"`), used as
+    /// the join key between a battery's flight list and its flights. `None` for
+    /// sources without such an id (EdgeTX).
     pub source_id: Option<String>,
+    /// Content/ID-based source fingerprints persisted in `flight_source` for
+    /// deduplication across re-imports (e.g. `"edgetx:sha256:<hex>"` per CSV file,
+    /// or `"vbar:F<flightno>"`). Multiple entries when continuation logs were folded.
+    pub fingerprints: Vec<String>,
 }
 
 /// A model referenced by the parsed flights (resolved-or-created at persist time).

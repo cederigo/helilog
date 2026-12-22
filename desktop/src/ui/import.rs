@@ -15,6 +15,7 @@
 
 use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, row, text};
 
+use crate::db::import_rules::ModelImportRule;
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::format;
 use crate::import::edgetx::parse_model_name;
@@ -111,6 +112,12 @@ fn chooser(s: &State, p: &Palette) -> El {
             .child(history.key("history-card"));
     }
 
+    if let Some(rules) = import_rules_card(s, p) {
+        column = column
+            .child(rune::el().h(theme::GAP).key("rules-gap"))
+            .child(rules.key("import-rules-card"));
+    }
+
     column
 }
 
@@ -150,6 +157,136 @@ fn source_card(p: &Palette, title: &str, description: &str, on_select: Option<fn
         }
     }
     card
+}
+
+/// The "Import Rules" card, listing ignored models first and mapped aliases below.
+/// Hidden when there are no rules yet.
+fn import_rules_card(s: &State, p: &Palette) -> Option<El> {
+    if s.import_rules.is_empty() {
+        return None;
+    }
+
+    let mut ignored: Vec<&ModelImportRule> = Vec::new();
+    let mut mapped: Vec<&ModelImportRule> = Vec::new();
+    for rule in &s.import_rules {
+        if rule.target_model_id.is_none() {
+            ignored.push(rule);
+        } else {
+            mapped.push(rule);
+        }
+    }
+
+    let mut summary_parts = Vec::new();
+    if !ignored.is_empty() {
+        summary_parts.push(format!("{} ignored", ignored.len()));
+    }
+    if !mapped.is_empty() {
+        summary_parts.push(format!(
+            "{} {}",
+            mapped.len(),
+            if mapped.len() == 1 { "alias" } else { "aliases" }
+        ));
+    }
+    let summary = text(summary_parts.join(" · "))
+        .font(CAPTION)
+        .color(p.muted_foreground);
+
+    const COL_INCOMING: f32 = 240.0;
+    let mut table = col()
+        .w_full()
+        .child(row().w_full().children([
+            head_cell(p, "Incoming name", Some(COL_INCOMING)),
+            head_cell(p, "Maps to", None),
+            head_cell(p, "", Some(120.0)),
+        ]));
+
+    let ordered = ignored.into_iter().chain(mapped.into_iter());
+    for (i, rule) in ordered.enumerate() {
+        if i > 0 {
+            table = table.child(hairline(p).key(format!("rule-sep-{}", rule.id)));
+        }
+        table = table.child(import_rule_row(s, p, rule, COL_INCOMING));
+    }
+
+    Some(
+        card::card(p, false)
+            .child(card::card_header(p, "Import Rules", Some(summary)))
+            .child(table),
+    )
+}
+
+fn import_rule_row(
+    s: &State,
+    p: &Palette,
+    rule: &ModelImportRule,
+    col_incoming: f32,
+) -> El {
+    let rule_id = rule.id;
+    let enabled = !s.import_rule_busy;
+
+    let target_cell: El = match (rule.target_model_id, &rule.target_model_name) {
+        (Some(model_id), Some(model_name)) => row()
+            .center_y()
+            .gap(6.0)
+            .child(text("→").font(CAPTION).color(p.muted_foreground))
+            .child(
+                text(model_name.clone())
+                    .key(format!("rule-model-link-{rule_id}"))
+                    .font(BODY_MEDIUM)
+                    .color(p.sky)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_model_detail(model_id)),
+            ),
+        _ => badge(p, "Ignored", BadgeTone::Error),
+    };
+
+    let action_label = if rule.target_model_id.is_none() {
+        "Un-ignore"
+    } else {
+        "Remove"
+    };
+    let action_color = if rule.target_model_id.is_none() {
+        p.foreground
+    } else {
+        p.punch
+    };
+
+    row()
+        .key(format!("rule-row-{rule_id}"))
+        .w_full()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.row_hover)
+        .child(
+            row()
+                .w(col_incoming)
+                .px(16.0)
+                .py(12.0)
+                .center_y()
+                .child(text(rule.source_name.clone()).font(BODY).color(p.foreground)),
+        )
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(16.0)
+                .py(12.0)
+                .center_y()
+                .child(target_cell),
+        )
+        .child(
+            row()
+                .w(120.0)
+                .px(16.0)
+                .py(12.0)
+                .center_y()
+                .justify_end()
+                .child(
+                    text_link(action_label, action_color, enabled, move |s: &mut State| {
+                        s.remove_import_rule(rule_id)
+                    })
+                    .key(format!("rule-remove-{rule_id}")),
+                ),
+        )
 }
 
 /// The "Imports" card, hidden while the first fetch is in flight or

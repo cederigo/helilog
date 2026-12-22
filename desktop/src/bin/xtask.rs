@@ -19,8 +19,9 @@ use diesel::prelude::*;
 use helilog_desktop::config::{Config, default_data_dir};
 use helilog_desktop::db::{
     self,
+    import_rules,
     imports::ImportStatus,
-    schema::{battery, flight, flight_telemetry_point, import, model, model_photo},
+    schema::{battery, flight, flight_telemetry_point, import, model, model_import_rule, model_photo},
 };
 
 /// Schema file this tool regenerates, relative to the crate root.
@@ -284,14 +285,40 @@ fn seed_fixture(
             .returning(model::id)
             .get_result(conn)?;
 
-        // Seed sample model photos on Logo 700 so the Model Detail photo gallery and
-        // lightbox can be visually inspected immediately on seeded data.
-        let sample_photos = [
-            ("seed_logo700_canopy.bmp", "Logo700_field.bmp", [0xc4u8, 0xfa, 0x00], [0x14, 0x18, 0x1f]),
-            ("seed_logo700_bench.bmp", "Logo700_bench.bmp", [0x29u8, 0xa8, 0xe0], [0x12, 0x14, 0x1a]),
+        // Seed initial import aliases for each model, plus an extra alias on Logo 700
+        // and one ignored model rule so both Model Detail and the Import Rules card
+        // can be inspected immediately on seeded data.
+        let seeded_rules: &[(&str, Option<i64>)] = &[
+            ("Logo 700", Some(logo700)),
+            ("L700_TX16S", Some(logo700)),
+            ("Logo 550SX", Some(logo550)),
+            ("Oxy 3", Some(oxy3)),
+            ("Goblin Raw 700", Some(goblin_raw)),
+            ("Goosky S2", Some(goosky_s2)),
+            ("Bench Test", None),
         ];
-        for (filename, original_name, accent, base) in sample_photos {
-            let bmp = make_sample_bmp(160, 108, accent, base);
+        for &(source_name, target_model_id) in seeded_rules {
+            let source_key = import_rules::normalize_source_key(source_name);
+            diesel::insert_into(model_import_rule::table)
+                .values((
+                    model_import_rule::source_key.eq(source_key),
+                    model_import_rule::source_name.eq(source_name),
+                    model_import_rule::target_model_id.eq(target_model_id),
+                    model_import_rule::created_at.eq(now),
+                    model_import_rule::updated_at.eq(now),
+                ))
+                .execute(conn)?;
+        }
+
+        // Seed sample model photos on Logo 700 so the Model Detail hero banner,
+        // photo gallery, cover picker, and Flight Detail banner can be visually inspected.
+        let sample_photos = [
+            ("seed_logo700_canopy.bmp", "Logo700_field.bmp", [0xc4u8, 0xfa, 0x00], [0x14, 0x18, 0x1f], true),
+            ("seed_logo700_bench.bmp", "Logo700_bench.bmp", [0x29u8, 0xa8, 0xe0], [0x12, 0x14, 0x1a], false),
+            ("seed_logo700_dusk.bmp", "Logo700_dusk.bmp", [0xe8u8, 0x00, 0x3a], [0x16, 0x13, 0x1e], false),
+        ];
+        for (filename, original_name, accent, base, is_cover) in sample_photos {
+            let bmp = make_sample_bmp(320, 200, accent, base);
             let _ = std::fs::write(photos_dir.join(filename), bmp);
             diesel::insert_into(model_photo::table)
                 .values((
@@ -299,6 +326,7 @@ fn seed_fixture(
                     model_photo::filename.eq(filename),
                     model_photo::original_name.eq(original_name),
                     model_photo::created_at.eq(now),
+                    model_photo::is_cover.eq(is_cover),
                 ))
                 .execute(conn)?;
         }

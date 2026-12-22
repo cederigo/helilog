@@ -10,7 +10,7 @@ use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
-use super::schema::{flight, model, model_photo};
+use super::schema::{flight, model, model_import_rule, model_photo};
 use super::DbError;
 
 /// Maximum photo file size accepted when uploading a model photo (25 MiB).
@@ -61,15 +61,23 @@ pub struct ModelPhoto {
     pub filename: String,
     pub original_name: String,
     pub created_at: NaiveDateTime,
+    pub is_cover: bool,
 }
 
-/// How to handle existing flights when deleting a model.
+/// How to handle existing flights (and import aliases) when deleting a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeleteModelFlightsAction {
     /// Delete the model and cascade-delete all of its flights (and telemetry).
-    DeleteFlights,
+    /// When `ignore_aliases` is true, converts the model's import aliases into
+    /// ignore rules (`target_model_id = NULL`) so future imports skip them.
+    DeleteFlights { ignore_aliases: bool },
     /// Reassign all of the model's flights to `target_model_id` before deleting the model.
-    TransferTo(i64),
+    /// When `transfer_aliases` is true, also moves the model's import aliases to
+    /// `target_model_id`.
+    TransferTo {
+        target_model_id: i64,
+        transfer_aliases: bool,
+    },
 }
 
 /// Number of models — the connection smoke test (formerly `GET /api/models`).
@@ -117,23 +125,16 @@ pub fn find_by_id(conn: &mut SqliteConnection, id: i64) -> Result<Option<Model>,
     ))
 }
 
-/// Rename model `id` to `new_name`, enforcing the backend's normalized-name
-/// uniqueness rule (`ModelService.update`):
-/// - trims whitespace and rejects empty names or names with no ASCII letters/digits;
-/// - allows changing spelling/casing/spacing of the *same* model (e.g. `"logo700"`
-///   → `"Logo 700"` keeps the same normalized key `"logo700"`);
-/// - rejects renaming to a name whose normalized key collides with a *different*
-///   existing model.
+/// Rename model `id` to `new_name`.
+///
+/// `model.name` is purely a UI display name (import matching uses
+/// `model_import_rule` aliases), so renaming never affects future imports:
+/// - trims whitespace and rejects empty names;
+/// - enforces exact trimmed uniqueness across models (matching `model_name_key`).
 pub fn rename(conn: &mut SqliteConnection, id: i64, new_name: &str) -> Result<Model, DbError> {
     let trimmed = new_name.trim();
     if trimmed.is_empty() {
         return Err(DbError("Model name cannot be empty".to_owned()));
-    }
-    let key = normalize_model_name(trimmed);
-    if key.is_empty() {
-        return Err(DbError(
-            "Model name must contain at least one letter or number (a-z, 0-9)".to_owned(),
-        ));
     }
 
     conn.immediate_transaction::<Model, DbError, _>(|tx| {
@@ -141,21 +142,17 @@ pub fn rename(conn: &mut SqliteConnection, id: i64, new_name: &str) -> Result<Mo
             return Err(DbError(format!("Model {id} not found")));
         };
 
-        let existing: Vec<(i64, String)> = model::table
-            .select((model::id, model::name))
-            .load::<(i64, String)>(tx)?;
-
-        if let Some((_, conflict_name)) = existing
-            .into_iter()
-            .find(|(other_id, other_name)| *other_id != id && normalize_model_name(other_name) == key)
-        {
-            return Err(DbError(format!(
-                "Model \"{conflict_name}\" already exists (matches normalized name \"{key}\")"
-            )));
-        }
-
         if current.name == trimmed {
             return Ok(current);
+        }
+
+        let conflict = model::table
+            .filter(model::id.ne(id).and(model::name.eq(trimmed)))
+            .select(model::name)
+            .first::<String>(tx)
+            .optional()?;
+        if let Some(conflict_name) = conflict {
+            return Err(DbError(format!("Model \"{conflict_name}\" already exists")));
         }
 
         let now = Utc::now().naive_utc();
@@ -168,7 +165,8 @@ pub fn rename(conn: &mut SqliteConnection, id: i64, new_name: &str) -> Result<Mo
     })
 }
 
-/// Delete model `id`, either deleting its flights or transferring them to another model first.
+/// Delete model `id`, either deleting its flights or transferring them to another model first,
+/// and optionally transferring or ignoring its import aliases.
 ///
 /// Returns the `filename`s of any `model_photo` rows removed with the model so the
 /// caller can clean up the corresponding files under `<data_dir>/model_photos/`.
@@ -187,52 +185,147 @@ pub fn delete(
             .select(model_photo::filename)
             .load::<String>(tx)?;
 
-        if let DeleteModelFlightsAction::TransferTo(target_id) = action {
-            if target_id == id {
-                return Err(DbError(
-                    "Cannot transfer flights to the model being deleted".to_owned(),
-                ));
+        let now = Utc::now().naive_utc();
+        match action {
+            DeleteModelFlightsAction::TransferTo {
+                target_model_id,
+                transfer_aliases,
+            } => {
+                if target_model_id == id {
+                    return Err(DbError(
+                        "Cannot transfer flights to the model being deleted".to_owned(),
+                    ));
+                }
+                if find_by_id(tx, target_model_id)?.is_none() {
+                    return Err(DbError(format!("Target model {target_model_id} not found")));
+                }
+                diesel::update(flight::table.filter(flight::model_id.eq(id)))
+                    .set((flight::model_id.eq(target_model_id), flight::updated_at.eq(now)))
+                    .execute(tx)?;
+                if transfer_aliases {
+                    diesel::update(
+                        model_import_rule::table
+                            .filter(model_import_rule::target_model_id.eq(Some(id))),
+                    )
+                    .set((
+                        model_import_rule::target_model_id.eq(Some(target_model_id)),
+                        model_import_rule::updated_at.eq(now),
+                    ))
+                    .execute(tx)?;
+                }
             }
-            if find_by_id(tx, target_id)?.is_none() {
-                return Err(DbError(format!("Target model {target_id} not found")));
+            DeleteModelFlightsAction::DeleteFlights { ignore_aliases } => {
+                if ignore_aliases {
+                    diesel::update(
+                        model_import_rule::table
+                            .filter(model_import_rule::target_model_id.eq(Some(id))),
+                    )
+                    .set((
+                        model_import_rule::target_model_id.eq(None::<i64>),
+                        model_import_rule::updated_at.eq(now),
+                    ))
+                    .execute(tx)?;
+                }
             }
-            let now = Utc::now().naive_utc();
-            diesel::update(flight::table.filter(flight::model_id.eq(id)))
-                .set((flight::model_id.eq(target_id), flight::updated_at.eq(now)))
-                .execute(tx)?;
         }
 
         // `PRAGMA foreign_keys = ON` cascades remaining flights (+ telemetry),
-        // maintenance records, and `model_photo` rows.
+        // maintenance records, `model_photo` rows, and any aliases still pointing at `id`.
         diesel::delete(model::table.filter(model::id.eq(id))).execute(tx)?;
         Ok(photo_files)
     })
 }
 
-/// All photos attached to `model_id`, newest first.
+/// All photos attached to `model_id`, cover photo first, then newest first.
 pub fn find_photos(conn: &mut SqliteConnection, model_id: i64) -> Result<Vec<ModelPhoto>, DbError> {
     let rows = model_photo::table
         .filter(model_photo::model_id.eq(model_id))
-        .order_by((model_photo::created_at.desc(), model_photo::id.desc()))
+        .order_by((
+            model_photo::is_cover.desc(),
+            model_photo::created_at.desc(),
+            model_photo::id.desc(),
+        ))
         .select((
             model_photo::id,
             model_photo::model_id,
             model_photo::filename,
             model_photo::original_name,
             model_photo::created_at,
+            model_photo::is_cover,
         ))
-        .load::<(i64, i64, String, String, NaiveDateTime)>(conn)?;
+        .load::<(i64, i64, String, String, NaiveDateTime, bool)>(conn)?;
 
     Ok(rows
         .into_iter()
-        .map(|(id, model_id, filename, original_name, created_at)| ModelPhoto {
+        .map(|(id, model_id, filename, original_name, created_at, is_cover)| ModelPhoto {
             id,
             model_id,
             filename,
             original_name,
             created_at,
+            is_cover,
         })
         .collect())
+}
+
+/// The active cover photo for `model_id` (explicitly marked `is_cover`, or newest photo).
+pub fn find_cover_photo(
+    conn: &mut SqliteConnection,
+    model_id: i64,
+) -> Result<Option<ModelPhoto>, DbError> {
+    let row = model_photo::table
+        .filter(model_photo::model_id.eq(model_id))
+        .order_by((
+            model_photo::is_cover.desc(),
+            model_photo::created_at.desc(),
+            model_photo::id.desc(),
+        ))
+        .select((
+            model_photo::id,
+            model_photo::model_id,
+            model_photo::filename,
+            model_photo::original_name,
+            model_photo::created_at,
+            model_photo::is_cover,
+        ))
+        .first::<(i64, i64, String, String, NaiveDateTime, bool)>(conn)
+        .optional()?;
+
+    Ok(row.map(|(id, model_id, filename, original_name, created_at, is_cover)| ModelPhoto {
+        id,
+        model_id,
+        filename,
+        original_name,
+        created_at,
+        is_cover,
+    }))
+}
+
+/// Mark `photo_id` as the explicit cover photo for `model_id` (clearing any previous cover).
+pub fn set_cover_photo(
+    conn: &mut SqliteConnection,
+    model_id: i64,
+    photo_id: i64,
+) -> Result<(), DbError> {
+    conn.immediate_transaction::<(), DbError, _>(|tx| {
+        let owner = model_photo::table
+            .filter(model_photo::id.eq(photo_id))
+            .select(model_photo::model_id)
+            .first::<i64>(tx)
+            .optional()?;
+        if owner != Some(model_id) {
+            return Err(DbError(format!(
+                "Photo {photo_id} does not belong to model {model_id}"
+            )));
+        }
+        diesel::update(model_photo::table.filter(model_photo::model_id.eq(model_id)))
+            .set(model_photo::is_cover.eq(false))
+            .execute(tx)?;
+        diesel::update(model_photo::table.filter(model_photo::id.eq(photo_id)))
+            .set(model_photo::is_cover.eq(true))
+            .execute(tx)?;
+        Ok(())
+    })
 }
 
 /// True when `path` has a supported model photo extension (case-insensitive).
@@ -335,6 +428,7 @@ pub fn upload_photos(
                 filename: filename.clone(),
                 original_name: original_name.clone(),
                 created_at: now,
+                is_cover: false,
             });
         }
         Ok(inserted)
@@ -425,34 +519,43 @@ mod tests {
     }
 
     #[test]
-    fn rename_allows_same_normalized_spelling_and_blocks_other_model_collision() {
+    fn rename_allows_arbitrary_unique_display_names_without_touching_aliases() {
+        use crate::db::import_rules;
+
         let db = TempDb::new("models-rename");
         let conn = &mut db.connect();
         insert_model(conn, 1, "logo700");
         insert_model(conn, 2, "Oxy 3");
 
-        // Changing formatting of the same model ("logo700" -> "Logo 700") succeeds.
-        let updated = rename(conn, 1, "  Logo 700  ").expect("reformat rename");
-        assert_eq!(updated.name, "Logo 700");
+        // Changing formatting or picking any custom display name succeeds.
+        let updated = rename(conn, 1, "  Mikado Logo 700 (Yellow)  ").expect("custom display rename");
+        assert_eq!(updated.name, "Mikado Logo 700 (Yellow)");
 
-        // Changing to a distinct normalized name also succeeds.
-        let updated = rename(conn, 1, "Logo 700 Xxtreme").expect("distinct rename");
-        assert_eq!(updated.name, "Logo 700 Xxtreme");
+        // Even names with different punctuation or symbols that share a normalized key
+        // with another model are allowed because display names are decoupled from imports.
+        let updated = rename(conn, 1, "oxy-3").expect("same normalized key allowed for display");
+        assert_eq!(updated.name, "oxy-3");
+        let updated = rename(conn, 1, "---").expect("symbol-only display name allowed");
+        assert_eq!(updated.name, "---");
 
-        // Colliding with another model's normalized name ("oxy3") is rejected.
-        let err = rename(conn, 1, "oxy-3").expect_err("normalized collision");
+        // Original import alias for model 1 stays intact and untouched.
+        let aliases = import_rules::list_for_model(conn, 1).expect("aliases");
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0].source_key, "logo700");
+
+        // Exact trimmed display-name collision with another model is still rejected.
+        let err = rename(conn, 1, "Oxy 3").expect_err("exact display collision");
         assert!(err.0.contains("Oxy 3"));
-        assert!(err.0.contains("oxy3"));
 
-        // Empty or punctuation-only names are rejected.
+        // Empty names and unknown ids are rejected.
         assert!(rename(conn, 1, "   ").is_err());
-        assert!(rename(conn, 1, "---").is_err());
         assert!(rename(conn, 999, "Ghost").is_err());
     }
 
     #[test]
-    fn delete_model_can_transfer_flights_or_delete_them_and_reports_photos() {
+    fn delete_model_can_transfer_or_ignore_aliases_and_reports_photos() {
         use crate::db::flights as db_flights;
+        use crate::db::import_rules;
         use crate::db::testutil::insert_flight;
         use chrono::{NaiveDate, NaiveTime};
 
@@ -463,6 +566,7 @@ mod tests {
         insert_model(conn, 1, "Logo 700");
         insert_model(conn, 2, "Logo 550SX");
         insert_model(conn, 3, "Oxy 3");
+        insert_model(conn, 4, "Bench Test");
 
         let d = NaiveDate::from_ymd_opt(2026, 8, 1)
             .unwrap()
@@ -479,24 +583,81 @@ mod tests {
         assert!(photos_dir.join(&uploaded[0].filename).exists());
 
         // Self-transfer and unknown target are rejected.
-        assert!(delete(conn, 1, DeleteModelFlightsAction::TransferTo(1)).is_err());
-        assert!(delete(conn, 1, DeleteModelFlightsAction::TransferTo(999)).is_err());
+        assert!(
+            delete(
+                conn,
+                1,
+                DeleteModelFlightsAction::TransferTo {
+                    target_model_id: 1,
+                    transfer_aliases: true,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            delete(
+                conn,
+                1,
+                DeleteModelFlightsAction::TransferTo {
+                    target_model_id: 999,
+                    transfer_aliases: true,
+                },
+            )
+            .is_err()
+        );
 
-        // Transfer flights from model 1 -> model 2, then delete model 1.
-        let removed_photos = delete(conn, 1, DeleteModelFlightsAction::TransferTo(2))
-            .expect("delete with transfer");
+        // Transfer flights + aliases from model 1 -> model 2, then delete model 1.
+        let removed_photos = delete(
+            conn,
+            1,
+            DeleteModelFlightsAction::TransferTo {
+                target_model_id: 2,
+                transfer_aliases: true,
+            },
+        )
+        .expect("delete with transfer");
         assert_eq!(removed_photos, vec![uploaded[0].filename.clone()]);
         assert!(find_by_id(conn, 1).expect("find deleted").is_none());
         let transferred = db_flights::find_by_model(conn, 2).expect("model 2 flights");
         assert_eq!(transferred.len(), 2);
         assert!(find_photos(conn, 1).expect("photos gone").is_empty());
+        let m2_aliases: Vec<String> = import_rules::list_for_model(conn, 2)
+            .expect("model 2 aliases")
+            .into_iter()
+            .map(|r| r.source_key)
+            .collect();
+        assert_eq!(m2_aliases, vec!["logo550sx", "logo700"]);
 
-        // Delete model 3 along with its flights.
-        let removed_photos_3 =
-            delete(conn, 3, DeleteModelFlightsAction::DeleteFlights).expect("delete with flights");
+        // Delete model 3 with ignore_aliases = true -> converts its alias into an ignore rule.
+        let removed_photos_3 = delete(
+            conn,
+            3,
+            DeleteModelFlightsAction::DeleteFlights { ignore_aliases: true },
+        )
+        .expect("delete with ignore");
         assert!(removed_photos_3.is_empty());
         assert!(find_by_id(conn, 3).expect("find model 3").is_none());
         assert!(db_flights::find_by_model(conn, 3).expect("model 3 flights").is_empty());
+        let all_rules = import_rules::list_all(conn).expect("all rules");
+        assert!(
+            all_rules
+                .iter()
+                .any(|r| r.source_key == "oxy3" && r.target_model_id.is_none()),
+            "oxy3 alias converted to ignore rule"
+        );
+
+        // Delete model 4 with ignore_aliases = false -> cascades alias away completely.
+        delete(
+            conn,
+            4,
+            DeleteModelFlightsAction::DeleteFlights { ignore_aliases: false },
+        )
+        .expect("delete without ignore");
+        let all_rules = import_rules::list_all(conn).expect("all rules after 4");
+        assert!(
+            !all_rules.iter().any(|r| r.source_key == "benchtest"),
+            "benchtest alias removed when ignore_aliases = false"
+        );
     }
 
     #[test]
@@ -529,5 +690,51 @@ mod tests {
         delete_photo(conn, &photos_dir, added[0].id).expect("delete photo");
         assert!(!photos_dir.join(&added[0].filename).exists());
         assert_eq!(find_photos(conn, 1).expect("remaining photos").len(), 1);
+    }
+
+    #[test]
+    fn set_cover_photo_orders_cover_first_and_falls_back_on_delete() {
+        let db = TempDb::new("models-cover-photo");
+        let conn = &mut db.connect();
+        let dir = db.path().parent().unwrap();
+        let photos_dir = dir.join("model_photos");
+        insert_model(conn, 1, "Logo 700");
+        insert_model(conn, 2, "Oxy 3");
+
+        let p1 = dir.join("first.jpg");
+        let p2 = dir.join("second.png");
+        fs::write(&p1, b"jpg-bytes").expect("write p1");
+        fs::write(&p2, b"png-bytes").expect("write p2");
+
+        let added = upload_photos(conn, &photos_dir, 1, &[p1, p2]).expect("upload");
+        let first_id = added[0].id;
+        let second_id = added[1].id;
+
+        // Default cover is newest (highest id when same timestamp).
+        assert_eq!(
+            find_cover_photo(conn, 1).expect("default cover").map(|p| p.id),
+            Some(second_id)
+        );
+
+        // Explicitly set first photo as cover.
+        set_cover_photo(conn, 1, first_id).expect("set cover");
+        let ordered = find_photos(conn, 1).expect("ordered");
+        assert_eq!(ordered[0].id, first_id);
+        assert!(ordered[0].is_cover);
+        assert!(!ordered[1].is_cover);
+        assert_eq!(
+            find_cover_photo(conn, 1).expect("explicit cover").map(|p| p.id),
+            Some(first_id)
+        );
+
+        // Wrong model id is rejected.
+        assert!(set_cover_photo(conn, 2, first_id).is_err());
+
+        // Deleting the cover falls back to the remaining photo.
+        delete_photo(conn, &photos_dir, first_id).expect("delete cover");
+        assert_eq!(
+            find_cover_photo(conn, 1).expect("fallback cover").map(|p| p.id),
+            Some(second_id)
+        );
     }
 }

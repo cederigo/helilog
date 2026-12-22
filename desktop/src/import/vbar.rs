@@ -38,6 +38,7 @@ use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::redirect::Policy;
 use scraper::{ElementRef, Html, Selector};
 
+use super::fingerprint::vbar_fingerprint;
 use super::progress::ProgressReporter;
 use super::types::{
     ParsedBattery, ParsedFlight, ParsedImport, ParsedModel, ParsedTelemetryPoint,
@@ -782,6 +783,7 @@ fn parse_csv_files(raw_data_path: &Path) -> Result<ParsedImport, ImportError> {
             telemetry,
             battery_name: None,
             source_id: Some(flight_id.to_owned()),
+            fingerprints: vec![vbar_fingerprint(flight_id)],
         });
     }
 
@@ -1163,6 +1165,7 @@ mod tests {
             telemetry: Vec::new(),
             battery_name: None,
             source_id: Some(source_id.to_owned()),
+            fingerprints: vec![vbar_fingerprint(source_id)],
         }
     }
 

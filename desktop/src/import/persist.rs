@@ -1,20 +1,21 @@
-//! Persisting a [`ParsedImport`] into the local db — Rust port of
-//! `persistParsedImport` in `apps/backend/src/import/import.service.ts`.
+//! Persisting a [`ParsedImport`] into the local db.
 //!
-//! Strategy (identical to the backend):
+//! Strategy:
 //! - **Models + batteries first**, in one short transaction: few rows, and a
 //!   half-written reference map would corrupt every flight link.
 //! - **Flights + telemetry afterwards**, outside a transaction: potentially
 //!   thousands of rows, and progress must be reportable per flight. A mid-way
 //!   failure leaves partial flights tagged with the import id — cleared on
-//!   reimport or when the failed import is deleted; the model+date findFirst
-//!   check keeps a retry idempotent.
+//!   reimport or when the failed import is deleted.
 //!
-//! Models resolve-or-create by *normalized* name ("Logo 700", "Logo-700" and
-//! "logo700" are one model; the first-seen spelling stays), batteries upsert by
-//! name.
+//! Models resolve exclusively through `model_import_rule` aliases/ignores (so
+//! `model.name` is purely a UI display name and renaming never breaks future
+//! imports). Newly created models automatically register an initial alias.
+//! Flights deduplicate by `flight_source.fingerprint` (EdgeTX raw CSV SHA-256
+//! or VBar native `F<id>`), falling back once to `flight.date` for pre-migration
+//! rows and backfilling their fingerprint(s).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
@@ -23,7 +24,10 @@ use diesel::sqlite::SqliteConnection;
 use super::progress::ProgressReporter;
 use super::types::{ParsedImport, ParsedTelemetryPoint};
 use super::ImportError;
-use crate::db::schema::{battery, flight, flight_telemetry_point, model};
+use crate::db::import_rules;
+use crate::db::schema::{
+    battery, flight, flight_source, flight_telemetry_point, model, model_import_rule,
+};
 use crate::db::DbError;
 
 /// Canonical model-name normalization lives in [`crate::db::models`].
@@ -36,6 +40,7 @@ pub struct PersistSummary {
     pub batteries_created: usize,
     pub flights_created: usize,
     pub flights_skipped: usize,
+    pub flights_ignored: usize,
 }
 
 /// Persist `parsed` as part of import `import_id`, reporting per-flight progress
@@ -51,13 +56,15 @@ pub fn persist_parsed_import(
     // that reads first and upgrades to a write fails immediately with
     // `SQLITE_BUSY` if another connection writes in between (e.g. a concurrent
     // pipeline flushing progress or finishing).
-    let (model_id_map, battery_id_map, mut summary) = reporter
+    let (model_id_map, ignored_models, battery_id_map, mut summary) = reporter
         .conn()
         .immediate_transaction(|conn| -> Result<_, DbError> {
-            let (models_created, model_id_map) = resolve_models(conn, import_id, parsed)?;
+            let (models_created, model_id_map, ignored_models) =
+                resolve_models(conn, import_id, parsed)?;
             let (batteries_created, battery_id_map) = resolve_batteries(conn, import_id, parsed)?;
             Ok((
                 model_id_map,
+                ignored_models,
                 battery_id_map,
                 PersistSummary {
                     models_created,
@@ -82,6 +89,8 @@ pub fn persist_parsed_import(
         total,
     )?;
 
+    let mut ignored_names_seen: BTreeSet<String> = BTreeSet::new();
+
     for (i, parsed_flight) in parsed.flights.iter().enumerate() {
         reporter.report(
             "persist",
@@ -89,6 +98,12 @@ pub fn persist_parsed_import(
             i as i64 + 1,
             total,
         )?;
+
+        if ignored_models.contains(&parsed_flight.model_name) {
+            summary.flights_ignored += 1;
+            ignored_names_seen.insert(parsed_flight.model_name.clone());
+            continue;
+        }
 
         let Some(&model_id) = model_id_map.get(&parsed_flight.model_name) else {
             continue;
@@ -98,20 +113,21 @@ pub fn persist_parsed_import(
             .as_deref()
             .and_then(|name| battery_id_map.get(name).copied());
 
-        // Idempotency: skip a flight that already exists for this model at the
-        // same start time (e.g. re-uploading the same EdgeTX logs). Backfill the
-        // battery link when a prior import created the flight without one.
-        let existing: Option<(i64, Option<i64>)> = flight::table
-            .filter(flight::model_id.eq(model_id).and(flight::date.eq(parsed_flight.date)))
-            .select((flight::id, flight::battery_id))
-            .first::<(i64, Option<i64>)>(reporter.conn())
-            .optional()?;
+        // Idempotency: match by content/ID fingerprint first (`flight_source`),
+        // falling back to `flight.date` (ignoring `model_id`) for pre-migration
+        // flights. On match, backfill battery link and any missing fingerprints.
+        let existing = find_existing_flight(
+            reporter.conn(),
+            &parsed_flight.fingerprints,
+            parsed_flight.date,
+        )?;
         if let Some((existing_id, existing_battery)) = existing {
             if battery_id.is_some() && existing_battery.is_none() {
                 diesel::update(flight::table.filter(flight::id.eq(existing_id)))
                     .set(flight::battery_id.eq(battery_id))
                     .execute(reporter.conn())?;
             }
+            record_flight_sources(reporter.conn(), existing_id, &parsed_flight.fingerprints)?;
             summary.flights_skipped += 1;
             continue;
         }
@@ -134,6 +150,7 @@ pub fn persist_parsed_import(
             ))
             .returning(flight::id)
             .get_result::<i64>(reporter.conn())?;
+        record_flight_sources(reporter.conn(), flight_id, &parsed_flight.fingerprints)?;
         summary.flights_created += 1;
 
         if !parsed_flight.telemetry.is_empty() {
@@ -148,9 +165,20 @@ pub fn persist_parsed_import(
         }
     }
 
+    if summary.flights_ignored > 0 {
+        let names: Vec<&str> = ignored_names_seen.iter().map(String::as_str).collect();
+        reporter.warn(&format!(
+            "{} flight{} skipped from ignored model{}: {}",
+            summary.flights_ignored,
+            if summary.flights_ignored == 1 { "" } else { "s" },
+            if names.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        ))?;
+    }
+
     if summary.flights_skipped > 0 {
         reporter.warn(&format!(
-            "{} flight{} already imported — skipped (matched by model and start time)",
+            "{} flight{} already imported — skipped",
             summary.flights_skipped,
             if summary.flights_skipped == 1 { "" } else { "s" }
         ))?;
@@ -159,49 +187,132 @@ pub fn persist_parsed_import(
     Ok(summary)
 }
 
-/// Resolve-or-create every parsed model (matching existing rows by normalized
-/// name), returning the created count and a parsed-name → id map. Runs inside the
-/// models+batteries transaction.
+/// Find an already-imported flight matching any incoming fingerprint in
+/// `flight_source`, falling back to `flight.date` for pre-migration rows.
+fn find_existing_flight(
+    conn: &mut SqliteConnection,
+    fingerprints: &[String],
+    date: NaiveDateTime,
+) -> Result<Option<(i64, Option<i64>)>, DbError> {
+    if !fingerprints.is_empty() {
+        let by_fp = flight_source::table
+            .inner_join(flight::table.on(flight_source::flight_id.eq(flight::id)))
+            .filter(flight_source::fingerprint.eq_any(fingerprints))
+            .select((flight::id, flight::battery_id))
+            .first::<(i64, Option<i64>)>(conn)
+            .optional()?;
+        if by_fp.is_some() {
+            return Ok(by_fp);
+        }
+    }
+
+    let by_date = flight::table
+        .filter(flight::date.eq(date))
+        .select((flight::id, flight::battery_id))
+        .first::<(i64, Option<i64>)>(conn)
+        .optional()?;
+    Ok(by_date)
+}
+
+/// Persist each source fingerprint onto `flight_id`, ignoring any fingerprint
+/// already recorded (idempotent backfill for pre-migration and continuation flights).
+fn record_flight_sources(
+    conn: &mut SqliteConnection,
+    flight_id: i64,
+    fingerprints: &[String],
+) -> Result<(), DbError> {
+    for fp in fingerprints {
+        if fp.is_empty() {
+            continue;
+        }
+        diesel::insert_or_ignore_into(flight_source::table)
+            .values((
+                flight_source::flight_id.eq(flight_id),
+                flight_source::fingerprint.eq(fp),
+            ))
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
+/// Resolve-or-create every parsed model exclusively through `model_import_rule`
+/// (aliases + ignores), returning `(models_created, parsed_name → model_id, ignored_names)`.
+/// Runs inside the models+batteries transaction.
 fn resolve_models(
     conn: &mut SqliteConnection,
     import_id: i64,
     parsed: &ParsedImport,
-) -> Result<(usize, HashMap<String, i64>), DbError> {
-    let existing: Vec<(i64, String)> = model::table
-        .select((model::id, model::name))
-        .load::<(i64, String)>(conn)?;
-    let mut model_by_key: HashMap<String, i64> = HashMap::new();
-    for (id, name) in &existing {
-        model_by_key
-            .entry(normalize_model_name(name))
-            .or_insert(*id);
-    }
+) -> Result<(usize, HashMap<String, i64>, HashSet<String>), DbError> {
+    let existing_rules: Vec<(String, Option<i64>)> = model_import_rule::table
+        .select((model_import_rule::source_key, model_import_rule::target_model_id))
+        .load::<(String, Option<i64>)>(conn)?;
+    let mut rule_by_key: HashMap<String, Option<i64>> = existing_rules.into_iter().collect();
+
+    let existing_names: Vec<String> = model::table.select(model::name).load::<String>(conn)?;
+    let mut used_display_names: HashSet<String> = existing_names.into_iter().collect();
 
     let mut model_id_map: HashMap<String, i64> = HashMap::new();
+    let mut ignored_models: HashSet<String> = HashSet::new();
     let mut created = 0;
+
     for parsed_model in &parsed.models {
-        let key = normalize_model_name(&parsed_model.name);
-        let id = match model_by_key.get(&key) {
-            Some(&id) => id,
+        let key = import_rules::normalize_source_key(&parsed_model.name);
+        if key.is_empty() {
+            continue;
+        }
+        match rule_by_key.get(&key).copied() {
+            Some(Some(target_id)) => {
+                model_id_map.insert(parsed_model.name.clone(), target_id);
+            }
+            Some(None) => {
+                ignored_models.insert(parsed_model.name.clone());
+            }
             None => {
+                let display_name = pick_unique_display_name(&parsed_model.name, &used_display_names);
                 let now = Utc::now().naive_utc();
                 let id: i64 = diesel::insert_into(model::table)
                     .values((
-                        model::name.eq(&parsed_model.name),
+                        model::name.eq(&display_name),
                         model::import_id.eq(Some(import_id)),
                         model::created_at.eq(now),
                         model::updated_at.eq(now),
                     ))
                     .returning(model::id)
                     .get_result::<i64>(conn)?;
+                diesel::insert_into(model_import_rule::table)
+                    .values((
+                        model_import_rule::source_key.eq(&key),
+                        model_import_rule::source_name.eq(parsed_model.name.trim()),
+                        model_import_rule::target_model_id.eq(Some(id)),
+                        model_import_rule::created_at.eq(now),
+                        model_import_rule::updated_at.eq(now),
+                    ))
+                    .execute(conn)?;
                 created += 1;
-                model_by_key.insert(key, id);
-                id
+                used_display_names.insert(display_name);
+                rule_by_key.insert(key, Some(id));
+                model_id_map.insert(parsed_model.name.clone(), id);
             }
-        };
-        model_id_map.insert(parsed_model.name.clone(), id);
+        }
     }
-    Ok((created, model_id_map))
+    Ok((created, model_id_map, ignored_models))
+}
+
+/// Choose a unique display name for a newly imported model when another model
+/// happens to have been manually renamed to the same label (`"<name> (2)"`, …).
+fn pick_unique_display_name(raw_name: &str, used: &HashSet<String>) -> String {
+    let base = raw_name.trim();
+    if !used.contains(base) {
+        return base.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 /// Upsert every parsed battery by name (existing packs keep their row — and their
@@ -303,6 +414,7 @@ mod tests {
             telemetry: Vec::new(),
             battery_name: None,
             source_id: None,
+            fingerprints: Vec::new(),
         }
     }
 
@@ -425,7 +537,7 @@ mod tests {
         let warnings = crate::import::types::parse_warnings(record.warnings.as_deref());
         assert_eq!(
             warnings,
-            vec!["1 flight already imported — skipped (matched by model and start time)"]
+            vec!["1 flight already imported — skipped"]
         );
     }
 
@@ -512,5 +624,134 @@ mod tests {
             .expect("row exists");
         assert_eq!(record.counts.models, 1);
         assert_eq!(record.counts.flights, 2);
+    }
+
+    /// Renaming a model to an arbitrary display name (even colliding with another
+    /// incoming model's raw name) never breaks future imports: aliases resolve
+    /// exclusively through `model_import_rule`, and a brand-new incoming model
+    /// disambiguates its display name cleanly.
+    #[test]
+    fn free_display_rename_does_not_affect_future_imports_and_disambiguates_new_models() {
+        use crate::db::models;
+
+        let fixture = fixture("persist-free-rename");
+        let mut parsed1 = ParsedImport::default();
+        parsed1.models.push(ParsedModel { name: "Logo700".to_owned() });
+        let mut f1 = flight("Logo700", ts(2026, 8, 18, 11, 31), 205);
+        f1.fingerprints = vec!["edgetx:sha256:aaa".to_owned()];
+        parsed1.flights.push(f1);
+
+        let mut reporter = ProgressReporter::new(
+            fixture.db.connect(),
+            fixture.import_id,
+            Arc::new(AtomicBool::new(false)),
+        );
+        persist_parsed_import(&mut reporter, fixture.import_id, &parsed1).expect("first import");
+
+        // User renames "Logo700" to "Oxy5" (an unrelated display name!).
+        let conn = &mut fixture.db.connect();
+        models::rename(conn, 1, "Oxy5").expect("rename to Oxy5");
+
+        // Next import has:
+        // - the same old Logo700 flight (should skip via fingerprint)
+        // - a new Logo700 flight (should map via alias to model 1, NOT create a second Logo700)
+        // - a brand-new Oxy5 model + flight (should create model 2 as "Oxy5 (2)" without error!)
+        let imp2 = imports::create(conn, "edgetx", None).expect("create imp2");
+        let mut parsed2 = ParsedImport::default();
+        parsed2.models.push(ParsedModel { name: "Logo700".to_owned() });
+        parsed2.models.push(ParsedModel { name: "Oxy5".to_owned() });
+        let mut f1_dup = flight("Logo700", ts(2026, 8, 18, 11, 31), 205);
+        f1_dup.fingerprints = vec!["edgetx:sha256:aaa".to_owned()];
+        let mut f2_new = flight("Logo700", ts(2026, 8, 19, 12, 0), 210);
+        f2_new.fingerprints = vec!["edgetx:sha256:bbb".to_owned()];
+        let mut f3_oxy = flight("Oxy5", ts(2026, 8, 19, 12, 15), 180);
+        f3_oxy.fingerprints = vec!["edgetx:sha256:ccc".to_owned()];
+        parsed2.flights.extend([f1_dup, f2_new, f3_oxy]);
+
+        let mut reporter2 = ProgressReporter::new(
+            fixture.db.connect(),
+            imp2,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let summary = persist_parsed_import(&mut reporter2, imp2, &parsed2).expect("second import");
+        assert_eq!(summary.models_created, 1, "only new Oxy5 created");
+        assert_eq!(summary.flights_created, 2, "new Logo700 + new Oxy5 flights created");
+        assert_eq!(summary.flights_skipped, 1, "old Logo700 flight skipped");
+
+        let all_models = models::find_all(conn).expect("all models");
+        let names: Vec<&str> = all_models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["Oxy5", "Oxy5 (2)"]);
+        // Model 1 ("Oxy5") has both Logo700 flights; Model 2 ("Oxy5 (2)") has the Oxy5 flight.
+        assert_eq!(crate::db::flights::find_by_model(conn, 1).unwrap().len(), 2);
+        assert_eq!(crate::db::flights::find_by_model(conn, 2).unwrap().len(), 1);
+    }
+
+    /// Pre-migration flights (no `flight_source` row) that were already moved to
+    /// another model still deduplicate via `flight.date` fallback and get their
+    /// fingerprint backfilled permanently.
+    #[test]
+    fn premigration_moved_flight_dedups_by_date_and_backfills_fingerprint() {
+        let fixture = fixture("persist-premigration-backfill");
+        let conn = &mut fixture.db.connect();
+        insert_model(conn, 1, "Heli A");
+        insert_model(conn, 2, "Heli B");
+        let date = ts(2026, 8, 18, 11, 31);
+        // Existing flight already moved to Heli B (model 2), with no flight_source row yet.
+        insert_flight(conn, 2, 10, date, 205, None, None);
+
+        let mut parsed = ParsedImport::default();
+        parsed.models.push(ParsedModel { name: "Heli A".to_owned() });
+        let mut f = flight("Heli A", date, 205);
+        f.fingerprints = vec!["edgetx:sha256:deadbeef".to_owned()];
+        parsed.flights.push(f);
+
+        let mut reporter = ProgressReporter::new(
+            fixture.db.connect(),
+            fixture.import_id,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let summary = persist_parsed_import(&mut reporter, fixture.import_id, &parsed).expect("persist");
+        assert_eq!(summary.flights_created, 0);
+        assert_eq!(summary.flights_skipped, 1);
+
+        // Fingerprint was backfilled onto flight 10!
+        let fps: Vec<(i64, String)> = flight_source::table
+            .select((flight_source::flight_id, flight_source::fingerprint))
+            .load::<(i64, String)>(conn)
+            .expect("load flight_source");
+        assert_eq!(fps, vec![(10, "edgetx:sha256:deadbeef".to_owned())]);
+    }
+
+    /// Ignored models are skipped cleanly with a clear warning on the import row.
+    #[test]
+    fn ignored_model_skips_model_and_flights_with_warning() {
+        use crate::db::models::{self, DeleteModelFlightsAction};
+
+        let fixture = fixture("persist-ignored-model");
+        let conn = &mut fixture.db.connect();
+        insert_model(conn, 1, "Sim");
+        models::delete(conn, 1, DeleteModelFlightsAction::DeleteFlights { ignore_aliases: true })
+            .expect("delete with ignore");
+
+        let mut parsed = ParsedImport::default();
+        parsed.models.push(ParsedModel { name: "Sim".to_owned() });
+        parsed.models.push(ParsedModel { name: "Logo 700".to_owned() });
+        parsed.flights.push(flight("Sim", ts(2026, 8, 18, 10, 0), 120));
+        parsed.flights.push(flight("Sim", ts(2026, 8, 18, 10, 10), 130));
+        parsed.flights.push(flight("Logo 700", ts(2026, 8, 18, 11, 0), 200));
+
+        let mut reporter = ProgressReporter::new(
+            fixture.db.connect(),
+            fixture.import_id,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let summary = persist_parsed_import(&mut reporter, fixture.import_id, &parsed).expect("persist");
+        assert_eq!(summary.models_created, 1);
+        assert_eq!(summary.flights_created, 1);
+        assert_eq!(summary.flights_ignored, 2);
+
+        let record = imports::find(conn, fixture.import_id).unwrap().unwrap();
+        let warnings = crate::import::types::parse_warnings(record.warnings.as_deref());
+        assert_eq!(warnings, vec!["2 flights skipped from ignored model: Sim"]);
     }
 }

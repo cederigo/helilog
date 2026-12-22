@@ -4,6 +4,7 @@
 pub mod activity_heatmap;
 pub mod button;
 pub mod card;
+pub mod detail_chrome;
 pub mod flight_detail;
 pub mod flight_table;
 pub mod flights_list;

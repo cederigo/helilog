@@ -27,6 +27,8 @@ impl TempDb {
         let mut conn = db.raw_connect();
         conn.run_pending_migrations(MIGRATIONS)
             .expect("apply migrations");
+        super::import_rules::finalize_pending_migration_rules(&mut conn)
+            .expect("finalize migration rules");
         db
     }
 
@@ -73,7 +75,8 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Insert a model row (minimal: id + name; timestamps set to `now`).
+/// Insert a model row (minimal: id + name; timestamps set to `now`) along with
+/// its initial import alias rule so import resolution tests see realistic state.
 pub fn insert_model(conn: &mut SqliteConnection, id: i64, name: &str) {
     let now = chrono::Utc::now().naive_utc();
     diesel::sql_query(
@@ -85,6 +88,7 @@ pub fn insert_model(conn: &mut SqliteConnection, id: i64, name: &str) {
     .bind::<diesel::sql_types::Timestamp, _>(now)
     .execute(conn)
     .expect("insert model");
+    super::import_rules::ensure_alias_tx(conn, id, name).expect("insert initial model alias");
 }
 
 /// Insert a battery row (minimal: id + name + capacity + cells).

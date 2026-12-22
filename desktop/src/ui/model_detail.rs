@@ -1,30 +1,35 @@
-//! Model detail screen — port of `apps/frontend/src/components/ModelDetail.tsx`
-//! plus inline model renaming, first-flight age & last-flown date, model deletion
-//! (with transfer-flights or delete-flights choice), and model photo uploads.
+//! Model detail screen — editorial cover-photo hero banner, 4-card KPI strip,
+//! Flights table, slide-over Model Settings drawer (rename, photos + cover picker,
+//! import aliases, and in-drawer transfer/delete), and photo lightbox.
 
 use rune::{
     Align, Color, Cursor, El, FileDialogOptions, ScrollSpec, Side, SurfaceFit, TextStyle, Tx, col,
     el, row, spacer, text,
 };
 
-use crate::db::models::{PHOTO_EXTENSIONS, normalize_model_name};
+use crate::db::import_rules::ModelImportRule;
+use crate::db::models::PHOTO_EXTENSIONS;
 use crate::format;
 use crate::state::{
     ModelDeleteMode, ModelDetailData, ModelDetailLoad, ModelPhotoItem, Route, State,
 };
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
+use crate::ui::detail_chrome::{
+    HERO_TITLE, PILL_TEXT, banner_pill, cover_hero_banner, detail_top_bar, drawer_divider,
+    drawer_section_label, kpi_card, settings_drawer_overlay,
+};
 use crate::ui::flight_table::{FlightTableOptions, flight_table_with};
 use crate::ui::input::TextInput;
-use crate::ui::theme::{self, BODY, BODY_BOLD, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette};
+use crate::ui::theme::{self, BODY, BODY_BOLD, BODY_MEDIUM, CAPTION, PARAGRAPH, Palette};
 
-/// `<dt>` label in the Model Details card (`text-xs uppercase tracking-widest`).
-const DETAIL_LABEL: TextStyle = TextStyle::new(12.0, 400.0).tracking(1.2);
-
-/// Emphasized caption for the live normalized-key readout and compact counters.
+/// Emphasized caption for compact badges and inline confirmation actions.
 const CAPTION_BOLD: TextStyle = TextStyle::new(12.0, 600.0);
 
-/// Key of the transfer-target model picker button inside the Delete Model banner.
+/// Tiny uppercase pill text for the `COVER` badge over photo thumbnails.
+const COVER_BADGE: TextStyle = TextStyle::new(10.0, 700.0).tracking(0.8);
+
+/// Key of the transfer-target model picker button inside the Delete Model flow.
 const DELETE_TARGET_PICKER_KEY: &str = "model-delete-target-picker";
 
 /// Top-level Model Detail screen.
@@ -48,7 +53,7 @@ pub fn model_detail_screen(s: &State, p: &Palette) -> El {
     }
 }
 
-fn centered_note(message: &str, color: rune::Color) -> El {
+fn centered_note(message: &str, color: Color) -> El {
     row()
         .w_full()
         .py(48.0)
@@ -57,50 +62,750 @@ fn centered_note(message: &str, color: rune::Color) -> El {
 }
 
 fn model_detail_ready(s: &State, data: &ModelDetailData, p: &Palette) -> El {
-    let model = &data.model;
+    let top_bar = detail_top_bar(
+        p,
+        "model-back",
+        |s: &mut State| s.model_detail_back(),
+        "model-settings-open",
+        false,
+        |s: &mut State| s.open_model_settings(),
+    )
+    .key("model-detail-header");
 
-    let header = row()
-        .key("model-detail-header")
+    let mut page = col()
         .w_full()
-        .mb(24.0)
-        .center_y()
         .gap(16.0)
-        .child(
-            button(p, "← Back", Variant::Ghost)
-                .key("model-back")
-                .on_press(|s: &mut State| s.model_detail_back()),
-        )
-        .child(text(&model.name).font(H1).color(p.foreground));
+        .child(top_bar)
+        .child(hero_banner(s, data, p));
 
-    let mut page = col().w_full().child(header);
-
-    if s.model_delete_open {
-        page = page.child(delete_confirm_panel(s, data, p).key("model-delete-panel").mb(16.0));
+    if let Some(err) = &s.model_photo_error
+        && !s.model_settings_open
+    {
+        page = page.child(
+            text(err.clone())
+                .key("model-photo-error-inline")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
     }
 
-    page.child(details_card(s, data, p).key("model-details-card").mb(16.0))
-        .child(photos_card(s, data, p).key("model-photos-card").mb(16.0))
+    page.child(kpi_strip(data, p))
         .child(flights_card(data, p).key("model-flights-card"))
 }
 
 // ---------------------------------------------------------------------------
-// Delete Model confirmation panel (transfer flights or delete flights)
+// Editorial Cover Hero Banner (220px with cover photo, compact card when 0)
 // ---------------------------------------------------------------------------
 
-fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    let model = &data.model;
+    let first_flown = data.flights.iter().map(|f| f.date).min();
+    let has_cover = data.cover_image.is_some();
+
+    let subtitle = match first_flown {
+        Some(first) => format!(
+            "In service {} · Maiden {}",
+            format::model_age_short(first),
+            format::month_year(first)
+        ),
+        None => "No flights logged yet".to_owned(),
+    };
+
+    let sub_color = if has_cover {
+        p.foreground.alpha(0.82)
+    } else {
+        p.muted_foreground
+    };
+
+    let bottom_left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(&model.name).font(HERO_TITLE).color(p.foreground))
+        .child(text(subtitle).font(CAPTION).color(sub_color));
+
+    let bottom_right = hero_photo_controls(s, data, p);
+
+    let mut banner = cover_hero_banner(
+        p,
+        "model-hero-banner",
+        data.cover_image.as_ref(),
+        p.sky,
+        bottom_left,
+        Some(bottom_right),
+    )
+    .on_drop_files(|s: &mut State, paths, _tx| s.upload_model_photos(paths.to_vec()))
+    .on_drop_hover(|s: &mut State, over, _tx| s.model_photo_hover = over);
+
+    if let Some(cover_photo) = data.photos.first() {
+        let cover_id = cover_photo.photo.id;
+        banner = banner
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.open_photo_lightbox(cover_id));
+    }
+
+    if s.model_photo_hover {
+        let drop_overlay = col()
+            .key("model-hero-drop-overlay")
+            .w_full()
+            .h_full()
+            .center()
+            .gap(4.0)
+            .fill(p.background.alpha(0.84))
+            .border(1.5, p.sky)
+            .border_dash(6.0, 4.0)
+            .radius(theme::RADIUS_CARD)
+            .absolute(0.0, 0.0)
+            .child(
+                text(format!("Drop photos to add to {}", model.name))
+                    .font(BODY_MEDIUM)
+                    .color(p.sky),
+            )
+            .child(
+                text("PNG, JPG, WebP, GIF, or BMP")
+                    .font(CAPTION)
+                    .color(p.muted_foreground),
+            );
+        banner = banner.child(drop_overlay);
+    }
+
+    banner
+}
+
+fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    let count = data.photos.len();
+    if count == 0 {
+        if s.model_photo_busy {
+            return banner_pill(p, "Uploading…".to_owned(), p.muted_foreground, false)
+                .key("model-hero-add-photo");
+        }
+        return banner_pill(p, "+ Add cover photo".to_owned(), p.sky, true)
+            .key("model-hero-add-photo")
+            .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx));
+    }
+
+    let mut strip = row().key("model-hero-gallery").center_y().gap(6.0);
+
+    if count > 1 {
+        // Show up to 4 mini-thumbs when <= 4 photos, or 3 thumbs + trailing count pill when > 4.
+        let max_thumbs = if count <= 4 { count } else { 3 };
+        for (idx, item) in data.photos.iter().take(max_thumbs).enumerate() {
+            let photo_id = item.photo.id;
+            let border_color = if idx == 0 {
+                p.neon
+            } else {
+                Color::srgb_u8(0xff, 0xff, 0xff).alpha(0.26)
+            };
+            let thumb: El = if let Some(img) = &item.image {
+                el().key(format!("model-hero-thumb-{photo_id}"))
+                    .w(48.0)
+                    .h(32.0)
+                    .radius(theme::RADIUS_CONTROL)
+                    .clip_rounded(theme::RADIUS_CONTROL)
+                    .fill(p.background)
+                    .border(1.5, border_color)
+                    .hover_border(p.sky)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_photo_lightbox(photo_id))
+            } else {
+                el().key(format!("model-hero-thumb-missing-{photo_id}"))
+                    .w(48.0)
+                    .h(32.0)
+                    .radius(theme::RADIUS_CONTROL)
+                    .fill(p.background)
+                    .border(1.0, p.border)
+            };
+            strip = strip.child(thumb);
+        }
+    }
+
+    let first_id = data.photos[0].photo.id;
+    let pill_label = if count == 1 {
+        "View photo".to_owned()
+    } else {
+        format!("{count} photos")
+    };
+    strip.child(
+        banner_pill(p, pill_label, p.foreground, true)
+            .key("model-hero-photo-count")
+            .on_press(move |s: &mut State| s.open_photo_lightbox(first_id)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 4-Card KPI Strip (Total Flights, Flight Time, Last Flown, Last Maintenance)
+// ---------------------------------------------------------------------------
+
+fn kpi_strip(data: &ModelDetailData, p: &Palette) -> El {
+    let total_flights = data.flights.len();
+    let total_sec: i64 = data.flights.iter().map(|f| f.duration).sum();
+    let last_flown = data.flights.iter().map(|f| f.date).max();
+
+    let flight_time_str = if total_flights == 0 {
+        "—".to_owned()
+    } else {
+        format::total_duration(total_sec)
+    };
+    let last_flown_str = last_flown
+        .map(format::date)
+        .unwrap_or_else(|| "—".to_owned());
+
+    let maint_configured =
+        data.model.maintenance_interval.is_some() || data.model.last_maintenance.is_some();
+    let last_maint_str = data
+        .model
+        .last_maintenance
+        .map(format::date)
+        .unwrap_or_else(|| "—".to_owned());
+    let maint_sub = match data.model.maintenance_interval {
+        Some(hours) => Some(format!("Every {}", format::maintenance_interval(Some(hours)))),
+        None => Some("No interval set".to_owned()),
+    };
+    let maint_accent = if maint_configured { p.neon } else { p.border };
+
+    row()
+        .key("model-kpi-strip")
+        .w_full()
+        .gap(theme::GAP)
+        .child(kpi_card(
+            p,
+            "model-kpi-flights",
+            "Total Flights",
+            total_flights.to_string(),
+            None,
+            p.sky,
+        ))
+        .child(kpi_card(
+            p,
+            "model-kpi-time",
+            "Flight Time",
+            flight_time_str,
+            None,
+            p.sky,
+        ))
+        .child(kpi_card(
+            p,
+            "model-kpi-last-flown",
+            "Last Flown",
+            last_flown_str,
+            None,
+            p.sky,
+        ))
+        .child(kpi_card(
+            p,
+            "model-kpi-maintenance",
+            "Last Maintenance",
+            last_maint_str,
+            maint_sub,
+            maint_accent,
+        ))
+}
+
+// ---------------------------------------------------------------------------
+// Flights card
+// ---------------------------------------------------------------------------
+
+fn flights_card(data: &ModelDetailData, p: &Palette) -> El {
+    let count = data.flights.len() as i64;
+    let count_caption = text(card::flights_caption(count))
+        .font(CAPTION)
+        .color(p.muted_foreground);
+
+    let body: El = if data.flights.is_empty() {
+        row()
+            .w_full()
+            .py(32.0)
+            .center()
+            .child(
+                text("No flights logged")
+                    .font(BODY)
+                    .color(p.muted_foreground),
+            )
+    } else {
+        flight_table_with(
+            p,
+            &data.flights,
+            FlightTableOptions { hide_model: true, sort: None },
+        )
+    };
+
+    card::card(p, false)
+        .child(card::card_header(p, "Flights", Some(count_caption)))
+        .child(body)
+}
+
+// ---------------------------------------------------------------------------
+// Root-mounted Model Settings Slide-Over Drawer
+// ---------------------------------------------------------------------------
+
+/// Right-hand slide-over Model Settings drawer hosting infrequent management tasks:
+/// Display Name, Photos (upload, set cover, two-step delete), Import Aliases, and
+/// Danger Zone (in-drawer Transfer or Delete flow).
+pub fn model_settings_drawer_overlay(s: &State, p: &Palette) -> Option<El> {
+    if !matches!(s.route, Route::ModelDetail(_)) || !s.model_settings_open {
+        return None;
+    }
+    let ModelDetailLoad::Ready(data) = &s.model_detail else {
+        return None;
+    };
+
+    let body = if s.model_delete_open {
+        delete_confirm_drawer_view(s, data, p)
+    } else {
+        main_settings_drawer_view(s, data, p)
+    };
+
+    Some(settings_drawer_overlay(
+        p,
+        "model-settings-backdrop",
+        "model-settings-drawer",
+        "model-settings-close",
+        "Model Settings",
+        |s: &mut State| s.close_model_settings(),
+        body,
+    ))
+}
+
+fn main_settings_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(drawer_rename_section(s, p))
+        .child(drawer_divider(p))
+        .child(drawer_photos_section(s, data, p))
+        .child(drawer_divider(p))
+        .child(drawer_aliases_section(s, data, p))
+        .child(drawer_divider(p))
+        .child(drawer_danger_section(s, data, p))
+}
+
+fn drawer_rename_section(s: &State, p: &Palette) -> El {
+    let input = TextInput::new("model-rename-input", &s.model_rename_input, |s: &mut State| {
+        &mut s.model_rename_input
+    })
+    .placeholder("e.g. Logo 700")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_model_rename())
+    .build(p)
+    .grow(1.0)
+    .min_w(0.0);
+
+    let save_btn = if s.model_rename_busy {
+        disabled_button(p, "Saving…", Variant::Primary).key("model-rename-save")
+    } else if s.model_rename_can_submit() {
+        button(p, "Save", Variant::Primary)
+            .key("model-rename-save")
+            .on_press(|s: &mut State| s.submit_model_rename())
+    } else {
+        disabled_button(p, "Save", Variant::Primary).key("model-rename-save")
+    };
+
+    let mut sec = col()
+        .key("drawer-rename-section")
+        .w_full()
+        .gap(8.0)
+        .child(drawer_section_label("Display Name", p.muted_foreground))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(input)
+                .child(save_btn),
+        )
+        .child(
+            text("Display name only — renaming does not affect future imports.")
+                .font(CAPTION)
+                .color(p.muted_foreground)
+                .wrap(),
+        );
+
+    if let Some(err) = &s.model_rename_error {
+        sec = sec.child(
+            text(err.clone())
+                .key("model-rename-error")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
+    }
+
+    sec
+}
+
+fn drawer_photos_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    let count = data.photos.len();
+    let title = format!("Photos ({count})");
+
+    let upload_trigger: El = if s.model_photo_busy {
+        text("Uploading…")
+            .key("model-photo-upload")
+            .font(CAPTION_BOLD)
+            .color(p.muted_foreground)
+    } else {
+        text("+ Upload photos")
+            .key("model-photo-upload")
+            .font(CAPTION_BOLD)
+            .color(p.sky)
+            .cursor(Cursor::Pointer)
+            .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx))
+    };
+
+    let mut sec = col()
+        .key("drawer-photos-section")
+        .w_full()
+        .gap(10.0)
+        .on_drop_files(|s: &mut State, paths, _tx| s.upload_model_photos(paths.to_vec()))
+        .on_drop_hover(|s: &mut State, over, _tx| s.model_photo_hover = over)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(drawer_section_label(&title, p.muted_foreground))
+                .child(upload_trigger),
+        );
+
+    if let Some(err) = &s.model_photo_error {
+        sec = sec.child(
+            text(err.clone())
+                .key("model-photo-error")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
+    }
+
+    if data.photos.is_empty() {
+        let border = if s.model_photo_hover { p.sky } else { p.border };
+        sec = sec.child(
+            col()
+                .key("model-photo-empty-dropzone")
+                .w_full()
+                .py(18.0)
+                .px(12.0)
+                .items_center()
+                .gap(4.0)
+                .radius(theme::RADIUS_CARD)
+                .border(1.5, border)
+                .border_dash(6.0, 4.0)
+                .fill(p.background)
+                .cursor(Cursor::Pointer)
+                .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx))
+                .child(
+                    text("No photos yet")
+                        .font(BODY_MEDIUM)
+                        .color(p.foreground),
+                )
+                .child(
+                    text("Click to browse or drop images here.")
+                        .font(CAPTION)
+                        .color(p.muted_foreground),
+                ),
+        );
+    } else {
+        let mut grid = col().key("model-photo-grid").w_full().gap(10.0);
+        const COLS: usize = 2;
+        for (row_idx, chunk) in data.photos.chunks(COLS).enumerate() {
+            let mut r = row()
+                .key(format!("model-photo-row-{row_idx}"))
+                .w_full()
+                .gap(10.0);
+            for (col_idx, item) in chunk.iter().enumerate() {
+                let is_cover = row_idx == 0 && col_idx == 0;
+                r = r.child(drawer_photo_tile(s, item, is_cover, p));
+            }
+            for pad in chunk.len()..COLS {
+                r = r.child(
+                    el().key(format!("photo-pad-{row_idx}-{pad}"))
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            }
+            grid = grid.child(r);
+        }
+        sec = sec.child(grid);
+    }
+
+    sec
+}
+
+fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palette) -> El {
+    let photo_id = item.photo.id;
+
+    let mut preview_wrap = el()
+        .key(format!("model-photo-img-{photo_id}"))
+        .w_full()
+        .h(88.0)
+        .fill(p.background)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_photo_lightbox(photo_id));
+
+    if let Some(img) = &item.image {
+        preview_wrap = preview_wrap.child(
+            el().w_full()
+                .h_full()
+                .pixels_fit(img.pixels(), SurfaceFit::Fill),
+        );
+    } else {
+        preview_wrap = preview_wrap.child(
+            row()
+                .w_full()
+                .h_full()
+                .center()
+                .child(text("Unavailable").font(CAPTION).color(p.muted_foreground)),
+        );
+    }
+
+    if is_cover {
+        preview_wrap = preview_wrap.child(
+            row()
+                .key(format!("model-photo-cover-badge-{photo_id}"))
+                .px(6.0)
+                .py(2.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.neon)
+                .absolute(6.0, 6.0)
+                .child(text("COVER").font(COVER_BADGE).color(p.primary_foreground)),
+        );
+    }
+
+    let footer: El = if s.model_photo_pending_delete == Some(photo_id) {
+        row()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .center_y()
+            .justify_between()
+            .gap(6.0)
+            .child(
+                text("Confirm")
+                    .key(format!("model-photo-confirm-del-{photo_id}"))
+                    .font(CAPTION_BOLD)
+                    .color(p.punch)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.delete_model_photo(photo_id)),
+            )
+            .child(
+                text("Cancel")
+                    .key(format!("model-photo-cancel-del-{photo_id}"))
+                    .font(CAPTION)
+                    .color(p.muted_foreground)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut State| s.model_photo_pending_delete = None),
+            )
+    } else {
+        let left_action: El = if is_cover {
+            text("Cover").font(CAPTION).color(p.muted_foreground)
+        } else if s.model_photo_busy {
+            text("Set cover")
+                .font(CAPTION)
+                .color(p.muted_foreground.alpha(0.5))
+        } else {
+            text("Set cover")
+                .key(format!("model-photo-set-cover-{photo_id}"))
+                .font(CAPTION)
+                .color(p.sky)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| s.set_model_cover_photo(photo_id))
+        };
+
+        let del_action: El = if s.model_photo_busy {
+            text("Delete")
+                .font(CAPTION)
+                .color(p.muted_foreground.alpha(0.5))
+        } else {
+            text("Delete")
+                .key(format!("model-photo-del-{photo_id}"))
+                .font(CAPTION)
+                .color(p.punch)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| s.toggle_model_photo_delete_confirm(photo_id))
+        };
+
+        row()
+            .w_full()
+            .px(8.0)
+            .py(6.0)
+            .center_y()
+            .justify_between()
+            .gap(6.0)
+            .child(left_action)
+            .child(del_action)
+    };
+
+    let tile_border = if is_cover { p.neon } else { p.border };
+
+    col()
+        .key(format!("model-photo-tile-{photo_id}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .radius(theme::RADIUS_CARD)
+        .clip_rounded(theme::RADIUS_CARD)
+        .fill(p.background)
+        .border(1.0, tile_border)
+        .hover_border(p.sky)
+        .child(preview_wrap)
+        .child(el().w_full().h(1.0).fill(p.border))
+        .child(footer)
+}
+
+fn drawer_aliases_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    let mut section = col()
+        .key("model-aliases-section")
+        .w_full()
+        .gap(10.0)
+        .child(drawer_section_label("Import Aliases", p.muted_foreground))
+        .child(
+            text("EdgeTX / VBar model names that map to this model on import.")
+                .font(CAPTION)
+                .color(p.muted_foreground)
+                .wrap(),
+        );
+
+    if data.aliases.is_empty() {
+        section = section.child(
+            text("No import aliases — future imports will not automatically map here.")
+                .key("model-aliases-empty")
+                .font(CAPTION)
+                .color(p.muted_foreground)
+                .wrap(),
+        );
+    } else {
+        let mut chip_rows = col().key("model-aliases-chips").w_full().gap(6.0);
+        const CHIPS_PER_ROW: usize = 2;
+        for (row_idx, chunk) in data.aliases.chunks(CHIPS_PER_ROW).enumerate() {
+            let mut r = row()
+                .key(format!("model-alias-row-{row_idx}"))
+                .w_full()
+                .gap(8.0);
+            for rule in chunk {
+                r = r.child(alias_chip(s, p, rule));
+            }
+            chip_rows = chip_rows.child(r);
+        }
+        section = section.child(chip_rows);
+    }
+
+    let input = TextInput::new("model-alias-input", &s.model_alias_input, |s: &mut State| {
+        &mut s.model_alias_input
+    })
+    .placeholder("e.g. Logo700 or L700_VBar")
+    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_add_model_alias())
+    .build(p)
+    .grow(1.0)
+    .min_w(0.0);
+
+    let add_btn = if s.model_alias_busy {
+        disabled_button(p, "Adding…", Variant::Outline).key("model-alias-save")
+    } else if s.model_alias_can_submit() {
+        button(p, "Add", Variant::Outline)
+            .key("model-alias-save")
+            .on_press(|s: &mut State| s.submit_add_model_alias())
+    } else {
+        disabled_button(p, "Add", Variant::Outline).key("model-alias-save")
+    };
+
+    section = section.child(
+        row()
+            .key("model-alias-add-controls")
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(input)
+            .child(add_btn),
+    );
+
+    if let Some(err) = &s.model_alias_error {
+        section = section.child(
+            text(err.clone())
+                .key("model-alias-error")
+                .font(CAPTION)
+                .color(p.punch)
+                .wrap(),
+        );
+    }
+
+    section
+}
+
+fn alias_chip(s: &State, p: &Palette, rule: &ModelImportRule) -> El {
+    let rule_id = rule.id;
+    let remove = if s.model_alias_busy {
+        text("×")
+            .font(CAPTION_BOLD)
+            .color(p.muted_foreground.alpha(0.4))
+    } else {
+        text("×")
+            .key(format!("model-alias-remove-{rule_id}"))
+            .font(CAPTION_BOLD)
+            .color(p.muted_foreground)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut State| s.remove_model_alias(rule_id))
+    };
+    row()
+        .key(format!("model-alias-chip-{rule_id}"))
+        .w_fit()
+        .px(10.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(theme::RADIUS_CONTROL)
+        .fill(p.background)
+        .border(1.0, p.border)
+        .child(text(rule.source_name.clone()).font(CAPTION).color(p.foreground))
+        .child(remove)
+}
+
+fn drawer_danger_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
+    let flight_count = data.flights.len();
+    let desc = if flight_count == 0 {
+        "Permanently delete this model and its uploaded photos.".to_owned()
+    } else {
+        let word = if flight_count == 1 { "flight" } else { "flights" };
+        format!("Transfer {flight_count} {word} to another model or permanently delete this model.")
+    };
+
+    let trigger = if s.model_delete_busy {
+        disabled_button(p, "Delete Model…", Variant::OutlineDanger).key("model-delete-start")
+    } else {
+        button(p, "Delete Model…", Variant::OutlineDanger)
+            .key("model-delete-start")
+            .on_press(|s: &mut State| s.toggle_model_delete_panel())
+    };
+
+    col()
+        .key("drawer-danger-section")
+        .w_full()
+        .gap(8.0)
+        .child(drawer_section_label("Danger Zone", p.punch))
+        .child(text(desc).font(CAPTION).color(p.muted_foreground).wrap())
+        .child(row().pt(2.0).child(trigger))
+}
+
+// ---------------------------------------------------------------------------
+// In-Drawer Delete Model Flow (Transfer flights or Delete flights)
+// ---------------------------------------------------------------------------
+
+fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     let flight_count = data.flights.len();
     let has_flights = flight_count > 0;
     let has_other_models = !data.other_models.is_empty();
     let flight_word = if flight_count == 1 { "flight" } else { "flights" };
 
     let mut panel = col()
+        .key("model-delete-panel")
         .w_full()
-        .px(20.0)
-        .py(18.0)
         .gap(14.0)
-        .radius(theme::RADIUS_CARD)
-        .fill(p.card)
-        .border(1.0, p.punch.alpha(0.6))
+        .child(
+            text("← Back to Model Settings")
+                .key("model-delete-back")
+                .font(CAPTION_BOLD)
+                .color(p.sky)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| s.cancel_model_delete()),
+        )
         .child(
             text(format!("Delete \"{}\"?", data.model.name))
                 .font(BODY_BOLD)
@@ -110,16 +815,27 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     if !has_flights {
         panel = panel.child(
             text("This model has no logged flights. Deleting it will permanently remove the model and its uploaded photos.")
-                .font(BODY)
+                .font(CAPTION)
                 .color(p.muted_foreground)
                 .wrap(),
         );
+        if !data.aliases.is_empty() {
+            panel = panel.child(checkbox_row(
+                p,
+                "model-delete-ignore-empty",
+                s.model_delete_ignore_aliases,
+                format!("Ignore {} on future imports", alias_summary(&data.aliases)),
+                |s: &mut State| {
+                    s.model_delete_ignore_aliases = !s.model_delete_ignore_aliases;
+                },
+            ));
+        }
     } else {
         panel = panel.child(
             text(format!(
                 "This model has {flight_count} {flight_word}. Choose how to handle them before deleting:"
             ))
-            .font(BODY)
+            .font(CAPTION)
             .color(p.muted_foreground)
             .wrap(),
         );
@@ -169,13 +885,12 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             };
             let picker = row()
                 .key(DELETE_TARGET_PICKER_KEY)
+                .w_full()
                 .h(34.0)
-                .min_w(220.0)
-                .max_w(320.0)
-                .px(12.0)
-                .gap(12.0)
+                .px(10.0)
+                .gap(8.0)
                 .center_y()
-                .fill(p.background)
+                .fill(p.card)
                 .hover_fill(p.row_hover)
                 .border(1.0, picker_border)
                 .hover_border(p.sky)
@@ -189,19 +904,42 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
                 .child(text(chevron).font(CAPTION).color(p.muted_foreground));
 
             transfer_body = transfer_body.child(
-                row()
+                col()
+                    .w_full()
                     .mt(4.0)
-                    .center_y()
-                    .gap(10.0)
+                    .gap(4.0)
                     .child(text("Target model:").font(CAPTION).color(p.muted_foreground))
                     .child(picker),
             );
+
+            if !data.aliases.is_empty() {
+                let target_label = s
+                    .model_delete_target_id
+                    .and_then(|tid| data.other_models.iter().find(|m| m.id == tid))
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| "the selected model".to_owned());
+                transfer_body = transfer_body.child(
+                    checkbox_row(
+                        p,
+                        "model-delete-transfer-aliases",
+                        s.model_delete_transfer_aliases,
+                        format!(
+                            "Route future imports ({}) to \"{target_label}\"",
+                            alias_summary(&data.aliases)
+                        ),
+                        |s: &mut State| {
+                            s.model_delete_transfer_aliases = !s.model_delete_transfer_aliases;
+                        },
+                    )
+                    .mt(4.0),
+                );
+            }
         }
 
         let mut transfer_opt = row()
             .key("model-delete-opt-transfer")
             .w_full()
-            .px(14.0)
+            .px(12.0)
             .py(12.0)
             .gap(10.0)
             .radius(theme::RADIUS_CONTROL)
@@ -230,10 +968,39 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             p.border
         };
         let delete_flights_dot = if delete_flights_selected { "●" } else { "○" };
+        let mut delete_flights_body = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(format!("Delete all {flight_count} {flight_word}"))
+                    .font(BODY_MEDIUM)
+                    .color(p.foreground),
+            )
+            .child(
+                text("Permanently remove this model, all of its flights, telemetry, and photos. This cannot be undone.")
+                    .font(CAPTION)
+                    .color(p.muted_foreground)
+                    .wrap(),
+            );
+        if delete_flights_selected && !data.aliases.is_empty() {
+            delete_flights_body = delete_flights_body.child(
+                checkbox_row(
+                    p,
+                    "model-delete-ignore-aliases",
+                    s.model_delete_ignore_aliases,
+                    format!("Ignore {} on future imports", alias_summary(&data.aliases)),
+                    |s: &mut State| {
+                        s.model_delete_ignore_aliases = !s.model_delete_ignore_aliases;
+                    },
+                )
+                .mt(4.0),
+            );
+        }
         let delete_flights_opt = row()
             .key("model-delete-opt-delete-flights")
             .w_full()
-            .px(14.0)
+            .px(12.0)
             .py(12.0)
             .gap(10.0)
             .radius(theme::RADIUS_CONTROL)
@@ -250,23 +1017,7 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
                         p.muted_foreground
                     }),
             )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(
-                        text(format!("Delete all {flight_count} {flight_word}"))
-                            .font(BODY_MEDIUM)
-                            .color(p.foreground),
-                    )
-                    .child(
-                        text("Permanently remove this model, all of its flights, telemetry, and photos. This cannot be undone.")
-                            .font(CAPTION)
-                            .color(p.muted_foreground)
-                            .wrap(),
-                    ),
-            );
+            .child(delete_flights_body);
 
         panel = panel.child(
             col()
@@ -280,7 +1031,7 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     if let Some(err) = &s.model_delete_error {
         panel = panel.child(
             text(err.clone())
-                .font(BODY)
+                .font(CAPTION)
                 .color(p.punch)
                 .wrap()
                 .key("model-delete-error"),
@@ -313,476 +1064,69 @@ fn delete_confirm_panel(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             .on_press(|s: &mut State| s.cancel_model_delete())
     };
 
-    panel.child(row().gap(8.0).child(confirm_btn).child(cancel_btn))
+    panel.child(row().gap(8.0).pt(4.0).child(confirm_btn).child(cancel_btn))
 }
 
-// ---------------------------------------------------------------------------
-// Model Details card (Name, Age, Last Flown, Maintenance)
-// ---------------------------------------------------------------------------
-
-fn details_card(s: &State, data: &ModelDetailData, p: &Palette) -> El {
-    let model = &data.model;
-
-    let header_action = (!s.model_rename_editing).then(|| {
-        let delete_btn = if s.model_delete_busy {
-            disabled_button(p, "Delete", Variant::OutlineDanger).key("model-delete-start")
-        } else {
-            button(p, "Delete", Variant::OutlineDanger)
-                .key("model-delete-start")
-                .on_press(|s: &mut State| s.toggle_model_delete_panel())
-        };
-        row()
-            .gap(8.0)
-            .child(
-                button(p, "Rename", Variant::Outline)
-                    .key("model-rename-start")
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.start_model_rename();
-                        tx.focus("model-rename-input", true);
-                    }),
-            )
-            .child(delete_btn)
-    });
-
-    let first_flown = data.flights.iter().map(|f| f.date).min();
-    let last_flown = data.flights.iter().map(|f| f.date).max();
-
-    let model_age = first_flown
-        .map(|first| format!("{} (since {})", format::model_age(first), format::date(first)))
-        .unwrap_or_else(|| "—".to_owned());
-    let last_flown_str = last_flown
-        .map(format::date)
-        .unwrap_or_else(|| "—".to_owned());
-
-    let maintenance_interval = format::maintenance_interval(model.maintenance_interval);
-    let last_maintenance = model
-        .last_maintenance
-        .map(format::date)
-        .unwrap_or_else(|| "—".to_owned());
-
-    let mut content = col().w_full().px(24.0).pt(8.0).pb(20.0).gap(14.0);
-
-    if s.model_rename_editing {
-        content = content
-            .child(rename_editor(s, p).key("model-rename-editor"))
-            .child(
-                detail_pair(
-                    detail_item(p, "Age", value_text(p, &model_age)),
-                    detail_item(p, "Last Flown", value_text(p, &last_flown_str)),
-                )
-                .key("model-dates-row"),
-            )
-            .child(
-                detail_pair(
-                    detail_item(p, "Maintenance Interval", value_text(p, &maintenance_interval)),
-                    detail_item(p, "Last Maintenance", value_text(p, &last_maintenance)),
-                )
-                .key("model-meta-row"),
-            );
-    } else {
-        content = content
-            .child(
-                detail_pair(
-                    detail_item(p, "Name", value_text(p, &model.name)),
-                    detail_item(p, "Maintenance Interval", value_text(p, &maintenance_interval)),
-                )
-                .key("model-primary-row"),
-            )
-            .child(
-                detail_pair(
-                    detail_item(p, "Age", value_text(p, &model_age)),
-                    detail_item(p, "Last Flown", value_text(p, &last_flown_str)),
-                )
-                .key("model-dates-row"),
-            )
-            .child(
-                detail_pair(
-                    detail_item(p, "Last Maintenance", value_text(p, &last_maintenance)),
-                    el().grow(1.0).min_w(0.0),
-                )
-                .key("model-secondary-row"),
-            );
+fn open_photo_picker(tx: &mut Tx) {
+    let options = FileDialogOptions {
+        title: "Upload model photos".to_owned(),
+        ..Default::default()
     }
-
-    card::card(p, false)
-        .child(card::card_header(p, "Model Details", header_action))
-        .child(content)
+    .filter("Images", PHOTO_EXTENSIONS);
+    tx.open_files(options, |s: &mut State, result, _tx| match result {
+        Ok(Some(paths)) => s.upload_model_photos(paths),
+        Ok(None) => {}
+        Err(e) => {
+            s.model_photo_error = Some(format!("Could not open the file picker: {e}"));
+        }
+    });
 }
 
-fn rename_editor(s: &State, p: &Palette) -> El {
-    let input = TextInput::new("model-rename-input", &s.model_rename_input, |s: &mut State| {
-        &mut s.model_rename_input
-    })
-    .placeholder("e.g. Logo 700")
-    .on_submit(|s: &mut State, _tx: &mut Tx| s.submit_model_rename())
-    .build(p)
-    .grow(1.0)
-    .max_w(360.0);
+fn alias_summary(aliases: &[ModelImportRule]) -> String {
+    match aliases {
+        [] => "aliases".to_owned(),
+        [only] => format!("\"{}\"", only.source_name),
+        [first, second] => format!("\"{}\" & \"{}\"", first.source_name, second.source_name),
+        many => format!("\"{}\" + {} more", many[0].source_name, many.len() - 1),
+    }
+}
 
-    let save_btn = if s.model_rename_busy {
-        disabled_button(p, "Saving…", Variant::Primary).key("model-rename-save")
-    } else if s.model_rename_can_submit() {
-        button(p, "Save", Variant::Primary)
-            .key("model-rename-save")
-            .on_press(|s: &mut State| s.submit_model_rename())
-    } else {
-        disabled_button(p, "Save", Variant::Primary).key("model-rename-save")
-    };
-
-    let cancel_btn = if s.model_rename_busy {
-        disabled_button(p, "Cancel", Variant::Ghost).key("model-rename-cancel")
-    } else {
-        button(p, "Cancel", Variant::Ghost)
-            .key("model-rename-cancel")
-            .on_press(|s: &mut State| s.cancel_model_rename())
-    };
-
-    let preview_key = normalize_model_name(&s.model_rename_input.text);
-
-    let mut editor = col()
+fn checkbox_row(
+    p: &Palette,
+    key: &'static str,
+    checked: bool,
+    label: String,
+    on_toggle: fn(&mut State),
+) -> El {
+    let box_fill = if checked { p.sky } else { p.background };
+    let box_border = if checked { p.sky } else { p.border };
+    let mark = if checked { "✓" } else { "" };
+    row()
+        .key(key)
         .w_full()
+        .center_y()
         .gap(8.0)
-        .child(
-            text("NAME")
-                .font(DETAIL_LABEL)
-                .color(p.muted_foreground)
-                .key("rename-label"),
-        )
+        .py(2.0)
+        .cursor(Cursor::Pointer)
+        .on_press(on_toggle)
         .child(
             row()
-                .key("rename-controls")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(input)
-                .child(save_btn)
-                .child(cancel_btn),
+                .w(16.0)
+                .h(16.0)
+                .center()
+                .radius(4.0)
+                .fill(box_fill)
+                .border(1.0, box_border)
+                .child(text(mark).font(CAPTION_BOLD).color(p.background)),
         )
-        .child(normalization_hint(p, &preview_key).key("rename-norm-hint"));
-
-    if let Some(err) = &s.model_rename_error {
-        editor = editor.child(
-            text(err.clone())
-                .font(BODY)
-                .color(p.punch)
-                .wrap()
-                .key("model-rename-error"),
-        );
-    }
-
-    editor
-}
-
-/// Hint explaining how HeliLog normalizes model names (`normalize_model_name`:
-/// lowercased, keeping only ASCII `a-z` and `0-9`, ignoring spaces & punctuation).
-fn normalization_hint(p: &Palette, live_key: &str) -> El {
-    let preview = if live_key.is_empty() {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(text("Normalized key:").font(CAPTION).color(p.muted_foreground))
-            .child(
-                text("none (include at least one letter or number)")
-                    .font(CAPTION_BOLD)
-                    .color(p.punch),
-            )
-    } else {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(text("Normalized key:").font(CAPTION).color(p.muted_foreground))
-            .child(text(live_key.to_owned()).font(CAPTION_BOLD).color(p.sky))
-    };
-
-    col()
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(4.0)
-        .radius(theme::RADIUS_CONTROL)
-        .fill(p.background)
-        .border(1.0, p.border)
         .child(
-            text(
-                "Model names are normalized for matching: lowercased with only letters and numbers (a-z, 0-9) kept — spaces and punctuation are ignored. For example, \"logo700\", \"Logo-700\", and \"Logo 700\" are treated as the same model.",
-            )
-            .font(CAPTION)
-            .color(p.muted_foreground)
-            .wrap(),
-        )
-        .child(preview)
-}
-
-// ---------------------------------------------------------------------------
-// Model Photos card (upload, drag-and-drop, thumbnail grid, delete, lightbox)
-// ---------------------------------------------------------------------------
-
-fn photos_card(s: &State, data: &ModelDetailData, p: &Palette) -> El {
-    let count = data.photos.len();
-    let count_label = if count == 0 {
-        None
-    } else {
-        Some(format!(
-            "{count} {}",
-            if count == 1 { "photo" } else { "photos" }
-        ))
-    };
-
-    let upload_btn = if s.model_photo_busy {
-        disabled_button(p, "Uploading…", Variant::Outline).key("model-photo-upload")
-    } else {
-        button(p, "Upload photos", Variant::Outline)
-            .key("model-photo-upload")
-            .on_press(|_s: &mut State, tx: &mut Tx| {
-                let options = FileDialogOptions {
-                    title: "Upload model photos".to_owned(),
-                    ..Default::default()
-                }
-                .filter("Images", PHOTO_EXTENSIONS);
-                tx.open_files(options, |s: &mut State, result, _tx| match result {
-                    Ok(Some(paths)) => s.upload_model_photos(paths),
-                    Ok(None) => {}
-                    Err(e) => {
-                        s.model_photo_error =
-                            Some(format!("Could not open the file picker: {e}"));
-                    }
-                });
-            })
-    };
-
-    let mut header_trailing = row().center_y().gap(12.0);
-    if let Some(label) = count_label {
-        header_trailing = header_trailing.child(
             text(label)
                 .font(CAPTION)
-                .color(p.muted_foreground)
-                .key("model-photo-count"),
-        );
-    }
-    header_trailing = header_trailing.child(upload_btn);
-
-    let mut body = col()
-        .w_full()
-        .px(24.0)
-        .pt(8.0)
-        .pb(20.0)
-        .gap(12.0)
-        .on_drop_files(|s: &mut State, paths, _tx| s.upload_model_photos(paths.to_vec()))
-        .on_drop_hover(|s: &mut State, over, _tx| s.model_photo_hover = over);
-
-    if let Some(err) = &s.model_photo_error {
-        body = body.child(
-            text(err.clone())
-                .font(BODY)
-                .color(p.punch)
-                .wrap()
-                .key("model-photo-error"),
-        );
-    }
-
-    if data.photos.is_empty() {
-        let zone_border = if s.model_photo_hover { p.sky } else { p.border };
-        let zone_fill = if s.model_photo_hover {
-            p.accent.alpha(0.1)
-        } else {
-            p.background
-        };
-        body = body.child(
-            col()
-                .key("model-photo-empty-dropzone")
-                .w_full()
-                .py(24.0)
-                .px(16.0)
-                .items_center()
-                .gap(4.0)
-                .radius(theme::RADIUS_CARD)
-                .border(1.5, zone_border)
-                .border_dash(6.0, 4.0)
-                .fill(zone_fill)
-                .child(
-                    text("No photos yet")
-                        .font(BODY_MEDIUM)
-                        .color(p.foreground),
-                )
-                .child(
-                    text("Drop PNG, JPG, or WebP images here or click Upload photos.")
-                        .font(CAPTION)
-                        .color(p.muted_foreground),
-                ),
-        );
-    } else {
-        let mut grid = col().key("model-photo-grid").w_full().gap(12.0);
-        const COLS: usize = 4;
-        for (row_idx, chunk) in data.photos.chunks(COLS).enumerate() {
-            let mut r = row()
-                .key(format!("model-photo-row-{row_idx}"))
-                .w_full()
-                .gap(12.0);
-            for item in chunk {
-                r = r.child(photo_tile(s, item, p));
-            }
-            for pad in chunk.len()..COLS {
-                r = r.child(el().key(format!("photo-pad-{row_idx}-{pad}")).grow(1.0).min_w(0.0));
-            }
-            grid = grid.child(r);
-        }
-        body = body.child(grid);
-    }
-
-    card::card(p, false)
-        .child(card::card_header(p, "Photos", Some(header_trailing)))
-        .child(body)
-}
-
-fn photo_tile(s: &State, item: &ModelPhotoItem, p: &Palette) -> El {
-    let photo_id = item.photo.id;
-    let preview: El = if let Some(img) = &item.image {
-        el().key(format!("model-photo-img-{photo_id}"))
-            .w_full()
-            .h(148.0)
-            .fill(p.background)
-            .pixels_fit(img.pixels(), SurfaceFit::Fill)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| s.open_photo_lightbox(photo_id))
-    } else {
-        row()
-            .key(format!("model-photo-missing-{photo_id}"))
-            .w_full()
-            .h(148.0)
-            .center()
-            .fill(p.background)
-            .child(
-                text("Image unavailable")
-                    .font(CAPTION)
-                    .color(p.muted_foreground),
-            )
-    };
-
-    let footer: El = if s.model_photo_pending_delete == Some(photo_id) {
-        row()
-            .w_full()
-            .px(10.0)
-            .py(8.0)
-            .center_y()
-            .justify_between()
-            .gap(8.0)
-            .child(
-                text("Confirm")
-                    .key(format!("model-photo-confirm-del-{photo_id}"))
-                    .font(CAPTION_BOLD)
-                    .color(p.punch)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.delete_model_photo(photo_id)),
-            )
-            .child(
-                text("Cancel")
-                    .key(format!("model-photo-cancel-del-{photo_id}"))
-                    .font(CAPTION)
-                    .color(p.muted_foreground)
-                    .cursor(Cursor::Pointer)
-                    .on_press(|s: &mut State| s.model_photo_pending_delete = None),
-            )
-    } else {
-        let short_name = truncate_label(&item.photo.original_name, 18);
-        row()
-            .w_full()
-            .px(10.0)
-            .py(8.0)
-            .center_y()
-            .gap(8.0)
-            .child(
-                text(short_name)
-                    .font(CAPTION)
-                    .color(p.muted_foreground)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                text("Remove")
-                    .key(format!("model-photo-del-{photo_id}"))
-                    .font(CAPTION)
-                    .color(p.punch)
-                    .cursor(Cursor::Pointer)
-                    .on_press(move |s: &mut State| s.toggle_model_photo_delete_confirm(photo_id)),
-            )
-    };
-
-    col()
-        .key(format!("model-photo-tile-{photo_id}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .radius(theme::RADIUS_CARD)
-        .clip_rounded(theme::RADIUS_CARD)
-        .fill(p.background)
-        .border(1.0, p.border)
-        .hover_border(p.sky)
-        .child(preview)
-        .child(el().w_full().h(1.0).fill(p.border))
-        .child(footer)
-}
-
-fn truncate_label(input: &str, max_chars: usize) -> String {
-    let mut chars = input.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Flights card
-// ---------------------------------------------------------------------------
-
-fn flights_card(data: &ModelDetailData, p: &Palette) -> El {
-    let count = data.flights.len() as i64;
-    let count_caption = text(card::flights_caption(count))
-        .font(CAPTION)
-        .color(p.muted_foreground);
-
-    let body: El = if data.flights.is_empty() {
-        row()
-            .w_full()
-            .py(32.0)
-            .center()
-            .child(
-                text("No flights logged")
-                    .font(BODY)
-                    .color(p.muted_foreground),
-            )
-    } else {
-        flight_table_with(
-            p,
-            &data.flights,
-            FlightTableOptions { hide_model: true, sort: None },
+                .color(p.foreground)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
         )
-    };
-
-    card::card(p, false)
-        .child(card::card_header(p, "Flights", Some(count_caption)))
-        .child(body)
-}
-
-fn detail_pair(left: El, right: El) -> El {
-    row().w_full().gap(32.0).child(left).child(right)
-}
-
-fn detail_item(p: &Palette, label: &str, value: El) -> El {
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(
-            text(label.to_uppercase())
-                .font(DETAIL_LABEL)
-                .color(p.muted_foreground),
-        )
-        .child(value)
-}
-
-fn value_text(p: &Palette, value: &str) -> El {
-    text(value.to_owned()).font(BODY_MEDIUM).color(p.foreground)
 }
 
 // ---------------------------------------------------------------------------
@@ -790,9 +1134,10 @@ fn value_text(p: &Palette, value: &str) -> El {
 // ---------------------------------------------------------------------------
 
 /// Root-mounted dropdown overlay for choosing the flight-transfer target model inside
-/// the Delete Model panel.
+/// the Delete Model view (mounted above the settings drawer in `view.rs`).
 pub fn model_delete_target_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)> {
     if !matches!(s.route, Route::ModelDetail(_))
+        || !s.model_settings_open
         || !s.model_delete_open
         || !s.model_delete_target_menu_open
     {
@@ -854,7 +1199,8 @@ pub fn model_delete_target_dropdown_overlay(s: &State, p: &Palette) -> Option<(E
     Some((backdrop, menu))
 }
 
-/// Full-viewport modal lightbox overlay for inspecting an uploaded model photo.
+/// Full-viewport modal lightbox overlay for inspecting an uploaded model photo,
+/// with Set-as-cover and two-step Delete controls.
 pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
     if !matches!(s.route, Route::ModelDetail(_)) {
         return None;
@@ -866,6 +1212,7 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
     let idx = data.photos.iter().position(|item| item.photo.id == photo_id)?;
     let item = &data.photos[idx];
     let total = data.photos.len();
+    let is_cover = idx == 0;
 
     let image_view: El = if let Some(img) = s.model_photo_lightbox_image.as_ref().or(item.image.as_ref()) {
         el().key(format!("lightbox-img-{photo_id}"))
@@ -884,32 +1231,69 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
             .child(text("Image unavailable").font(BODY).color(p.muted_foreground))
     };
 
+    let mut title_row = row()
+        .center_y()
+        .gap(10.0)
+        .child(
+            text(item.photo.original_name.clone())
+                .font(BODY_MEDIUM)
+                .color(p.foreground),
+        );
+    if is_cover {
+        title_row = title_row.child(
+            row()
+                .key("lightbox-cover-badge")
+                .px(6.0)
+                .py(2.0)
+                .radius(theme::RADIUS_CONTROL)
+                .fill(p.neon.alpha(0.16))
+                .border(1.0, p.neon.alpha(0.45))
+                .child(text("COVER").font(COVER_BADGE).color(p.neon)),
+        );
+    }
+
     let mut controls = row().center_y().gap(8.0);
-    if total > 1 {
+    if !is_cover {
+        let cover_btn = if s.model_photo_busy {
+            disabled_button(p, "Set as cover", Variant::Outline).key("lightbox-set-cover")
+        } else {
+            button(p, "Set as cover", Variant::Outline)
+                .key("lightbox-set-cover")
+                .on_press(move |s: &mut State| s.set_model_cover_photo(photo_id))
+        };
+        controls = controls.child(cover_btn);
+    }
+
+    if s.model_photo_pending_delete == Some(photo_id) {
         controls = controls
             .child(
-                text(format!("{} / {}", idx + 1, total))
-                    .font(CAPTION)
-                    .color(p.muted_foreground),
+                button(p, "Confirm delete", Variant::Danger)
+                    .key("lightbox-confirm-delete")
+                    .on_press(move |s: &mut State| s.delete_model_photo(photo_id)),
             )
             .child(
-                button(p, "← Prev", Variant::Outline)
-                    .key("lightbox-prev")
-                    .on_press(|s: &mut State| s.step_photo_lightbox(-1)),
-            )
-            .child(
-                button(p, "Next →", Variant::Outline)
-                    .key("lightbox-next")
-                    .on_press(|s: &mut State| s.step_photo_lightbox(1)),
+                button(p, "Cancel", Variant::Ghost)
+                    .key("lightbox-cancel-delete")
+                    .on_press(|s: &mut State| s.model_photo_pending_delete = None),
             );
+    } else {
+        let del_btn = if s.model_photo_busy {
+            disabled_button(p, "Delete", Variant::OutlineDanger).key("lightbox-delete")
+        } else {
+            button(p, "Delete", Variant::OutlineDanger)
+                .key("lightbox-delete")
+                .on_press(move |s: &mut State| s.toggle_model_photo_delete_confirm(photo_id))
+        };
+        controls = controls.child(del_btn);
     }
+
     controls = controls.child(
         button(p, "Close", Variant::Ghost)
             .key("lightbox-close")
             .on_press(|s: &mut State| s.close_photo_lightbox()),
     );
 
-    let modal = col()
+    let mut modal = col()
         .key("model-photo-lightbox-modal")
         .w(860.0)
         .padding(20.0)
@@ -923,15 +1307,39 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
                 .w_full()
                 .center_y()
                 .gap(12.0)
-                .child(
-                    text(item.photo.original_name.clone())
-                        .font(BODY_MEDIUM)
-                        .color(p.foreground),
-                )
+                .child(title_row)
                 .child(spacer())
                 .child(controls),
         )
         .child(image_view);
+
+    if total > 1 {
+        modal = modal.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    text(format!("{} / {}", idx + 1, total))
+                        .font(PILL_TEXT)
+                        .color(p.muted_foreground),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            button(p, "← Prev", Variant::Outline)
+                                .key("lightbox-prev")
+                                .on_press(|s: &mut State| s.step_photo_lightbox(-1)),
+                        )
+                        .child(
+                            button(p, "Next →", Variant::Outline)
+                                .key("lightbox-next")
+                                .on_press(|s: &mut State| s.step_photo_lightbox(1)),
+                        ),
+                ),
+        );
+    }
 
     Some(
         row()

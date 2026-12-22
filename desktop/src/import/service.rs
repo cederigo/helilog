@@ -31,7 +31,7 @@ use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
 
 use super::edgetx::parse_edgetx_dir;
-use super::persist::{self, persist_parsed_import};
+use super::persist::persist_parsed_import;
 use super::progress::{ProgressReporter, ProgressSink};
 use super::types::{local_naive_to_utc, ParsedImport};
 use super::vbar;
@@ -408,9 +408,9 @@ pub fn parse_manual_date(input: &str) -> Option<NaiveDateTime> {
     Some(local_naive_to_utc(date.and_time(time)))
 }
 
-/// Log one flight by hand (the manual-entry form): resolve-or-create the model by
-/// normalized name and insert the flight — no import row, mirroring the web's
-/// `POST /api/flights` (`ManualFlightForm.tsx`'s `resolveModelId` + create).
+/// Log one flight by hand (the manual-entry form): match an existing model by
+/// case-insensitive display name or active import alias, or create a new model
+/// (registering its initial import alias), then insert the flight — no import row.
 /// Returns the newly created flight's id.
 pub fn create_manual_flight(
     config: &Config,
@@ -427,39 +427,47 @@ pub fn create_manual_flight(
     }
 
     let mut conn = db::connect(&config.db_path)?;
-    let key = persist::normalize_model_name(name);
-    let existing: Vec<(i64, String)> = model::table
-        .select((model::id, model::name))
-        .load::<(i64, String)>(&mut conn)?;
-    let model_id = match existing
-        .iter()
-        .find(|(_, existing_name)| persist::normalize_model_name(existing_name) == key)
-    {
-        Some((id, _)) => *id,
-        None => {
-            let now = Utc::now().naive_utc();
-            diesel::insert_into(model::table)
-                .values((
-                    model::name.eq(name),
-                    model::created_at.eq(now),
-                    model::updated_at.eq(now),
-                ))
-                .returning(model::id)
-                .get_result::<i64>(&mut conn)?
-        }
-    };
+    let flight_id = conn
+        .immediate_transaction::<i64, db::DbError, _>(|tx| {
+            let existing: Vec<(i64, String)> = model::table
+                .select((model::id, model::name))
+                .load::<(i64, String)>(tx)?;
+            let name_lower = name.to_lowercase();
+            let model_id = if let Some((id, _)) = existing
+                .iter()
+                .find(|(_, existing_name)| existing_name.to_lowercase() == name_lower)
+            {
+                *id
+            } else if let Some(id) = db::import_rules::find_target_model_id(tx, name)? {
+                id
+            } else {
+                let now = Utc::now().naive_utc();
+                let id = diesel::insert_into(model::table)
+                    .values((
+                        model::name.eq(name),
+                        model::created_at.eq(now),
+                        model::updated_at.eq(now),
+                    ))
+                    .returning(model::id)
+                    .get_result::<i64>(tx)?;
+                db::import_rules::ensure_alias_tx(tx, id, name)?;
+                id
+            };
 
-    let now = Utc::now().naive_utc();
-    let flight_id: i64 = diesel::insert_into(flight::table)
-        .values((
-            flight::model_id.eq(model_id),
-            flight::date.eq(date),
-            flight::duration.eq(duration_seconds),
-            flight::created_at.eq(now),
-            flight::updated_at.eq(now),
-        ))
-        .returning(flight::id)
-        .get_result(&mut conn)?;
+            let now = Utc::now().naive_utc();
+            let flight_id: i64 = diesel::insert_into(flight::table)
+                .values((
+                    flight::model_id.eq(model_id),
+                    flight::date.eq(date),
+                    flight::duration.eq(duration_seconds),
+                    flight::created_at.eq(now),
+                    flight::updated_at.eq(now),
+                ))
+                .returning(flight::id)
+                .get_result(tx)?;
+            Ok(flight_id)
+        })
+        .map_err(ImportError::Db)?;
     Ok(flight_id)
 }
 
@@ -642,5 +650,171 @@ mod tests {
         let total_flights: i64 = flight::table.count().get_result(&mut conn).expect("count flights");
         assert_eq!(total_models, 3);
         assert_eq!(total_flights, 4);
+    }
+
+    /// Full user cleanup workflow:
+    /// 1. Import EdgeTX folder (GOOSKY S2, Oxy5, Logo700, Merge Heli continuation pair).
+    /// 2. Rename GOOSKY S2 -> "Goosky S2 Max (Main)" (different normalized key).
+    /// 3. Delete Oxy5 and transfer its flights + aliases to Goosky S2 Max.
+    /// 4. Delete Logo700 and its flights (default ignore).
+    /// 5. Reassign Merge Heli's flight to Goosky S2 Max.
+    /// 6. Re-import the entire EdgeTX folder again (plus re-importing just the second
+    ///    continuation CSV on its own) -> zero recreated models, zero duplicate flights!
+    #[test]
+    fn cleanup_survives_edgetx_folder_reimport_and_continuation_reimport() {
+        use crate::db::{flights, import_rules, models};
+
+        let ws = TestWorkspace::new("cleanup-survives-reimport");
+        let no_cancel = || Arc::new(AtomicBool::new(false));
+
+        let all_files = vec![
+            edgetx_fixture("GOOSKY S2-2026-08-18-113158.csv"),
+            edgetx_fixture("Oxy5-2026-08-15-142457.csv"),
+            edgetx_fixture("Logo700-2026-08-29-152349.csv"),
+            edgetx_fixture("Merge Heli-2026-09-05-105941.csv"),
+            edgetx_fixture("Merge Heli-2026-09-05-110124.csv"),
+        ];
+
+        // 1. Initial folder import: 4 models, 4 flights (Merge Heli pair auto-merged).
+        let imp1 = start_edge_tx_import(&ws.config, &all_files).expect("start imp1");
+        run_edge_tx_pipeline(&ws.config, imp1, no_cancel(), None).expect("run imp1");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect");
+        let all_models = models::find_all(&mut conn).expect("find_all");
+        let id_of = |name: &str| {
+            all_models
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("model {name} missing"))
+                .id
+        };
+        let s2_id = id_of("GOOSKY S2");
+        let oxy5_id = id_of("Oxy5");
+        let logo700_id = id_of("Logo700");
+        let merge_id = id_of("Merge Heli");
+
+        // 2. Rename GOOSKY S2 -> custom display name.
+        models::rename(&mut conn, s2_id, "Goosky S2 Max (Main)").expect("rename s2");
+
+        // 3. Delete Oxy5 and transfer flights + alias to Goosky S2 Max.
+        models::delete(
+            &mut conn,
+            oxy5_id,
+            models::DeleteModelFlightsAction::TransferTo {
+                target_model_id: s2_id,
+                transfer_aliases: true,
+            },
+        )
+        .expect("transfer oxy5");
+
+        // 4. Delete Logo700 + its flights (default ignore).
+        models::delete(
+            &mut conn,
+            logo700_id,
+            models::DeleteModelFlightsAction::DeleteFlights { ignore_aliases: true },
+        )
+        .expect("ignore logo700");
+
+        // 5. Reassign Merge Heli's single flight to Goosky S2 Max (leaving Merge Heli alive).
+        let merge_flights = flights::find_by_model(&mut conn, merge_id).expect("merge flights");
+        assert_eq!(merge_flights.len(), 1);
+        flights::reassign_model(&mut conn, merge_flights[0].id, s2_id).expect("reassign flight");
+
+        assert_eq!(models::find_all(&mut conn).unwrap().len(), 2);
+        assert_eq!(flights::find_by_model(&mut conn, s2_id).unwrap().len(), 3);
+        assert_eq!(flights::find_by_model(&mut conn, merge_id).unwrap().len(), 0);
+        drop(conn);
+
+        // 6a. Re-import the exact same EdgeTX folder!
+        let imp2 = start_edge_tx_import(&ws.config, &all_files).expect("start imp2");
+        run_edge_tx_pipeline(&ws.config, imp2, no_cancel(), None).expect("run imp2");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after imp2");
+        assert_eq!(models::find_all(&mut conn).unwrap().len(), 2, "no models recreated");
+        assert_eq!(
+            flights::find_by_model(&mut conn, s2_id).unwrap().len(),
+            3,
+            "all 3 flights remain on Goosky S2 Max with zero duplicates"
+        );
+        assert_eq!(
+            flights::find_by_model(&mut conn, merge_id).unwrap().len(),
+            0,
+            "reassigned flight not recreated on Merge Heli"
+        );
+        let rec2 = db::imports::find(&mut conn, imp2).unwrap().unwrap();
+        assert_eq!(rec2.counts.flights, 0);
+        assert_eq!(rec2.counts.models, 0);
+        let warnings2 = crate::import::types::parse_warnings(rec2.warnings.as_deref());
+        assert!(warnings2.iter().any(|w| w.contains("ignored model: Logo700")));
+        assert!(warnings2.iter().any(|w| w.contains("3 flights already imported")));
+        drop(conn);
+
+        // 6b. Even importing ONLY the second continuation CSV alone is caught by its
+        // constituent SHA-256 fingerprint!
+        let imp3 = start_edge_tx_import(
+            &ws.config,
+            &[edgetx_fixture("Merge Heli-2026-09-05-110124.csv")],
+        )
+        .expect("start imp3");
+        run_edge_tx_pipeline(&ws.config, imp3, no_cancel(), None).expect("run imp3");
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after imp3");
+        assert_eq!(flights::find_by_model(&mut conn, s2_id).unwrap().len(), 3);
+        assert_eq!(flights::find_by_model(&mut conn, merge_id).unwrap().len(), 0);
+
+        // 7. Un-ignoring Logo700 allows importing it again!
+        let logo_rule = import_rules::list_all(&mut conn)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.source_key == "logo700" && r.target_model_id.is_none())
+            .expect("logo700 ignore rule exists");
+        import_rules::remove_rule(&mut conn, logo_rule.id).expect("un-ignore logo700");
+        drop(conn);
+
+        let imp4 = start_edge_tx_import(
+            &ws.config,
+            &[edgetx_fixture("Logo700-2026-08-29-152349.csv")],
+        )
+        .expect("start imp4");
+        run_edge_tx_pipeline(&ws.config, imp4, no_cancel(), None).expect("run imp4");
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after imp4");
+        assert_eq!(models::find_all(&mut conn).unwrap().len(), 3);
+        let rec4 = db::imports::find(&mut conn, imp4).unwrap().unwrap();
+        assert_eq!(rec4.counts.flights, 1);
+    }
+
+    /// Manually merging two flights preserves both source fingerprints on the
+    /// surviving flight so re-importing both CSVs creates zero duplicates.
+    #[test]
+    fn manual_flight_merge_preserves_fingerprints_on_reimport() {
+        use crate::db::{flights, models};
+
+        let ws = TestWorkspace::new("manual-merge-fingerprints");
+        let no_cancel = || Arc::new(AtomicBool::new(false));
+
+        // Import the two Merge Heli files in separate imports so they are NOT
+        // auto-merged during parsing.
+        let f1 = edgetx_fixture("Merge Heli-2026-09-05-105941.csv");
+        let f2 = edgetx_fixture("Merge Heli-2026-09-05-110124.csv");
+        let imp1 = start_edge_tx_import(&ws.config, std::slice::from_ref(&f1)).expect("imp1");
+        run_edge_tx_pipeline(&ws.config, imp1, no_cancel(), None).expect("run imp1");
+        let imp2 = start_edge_tx_import(&ws.config, std::slice::from_ref(&f2)).expect("imp2");
+        run_edge_tx_pipeline(&ws.config, imp2, no_cancel(), None).expect("run imp2");
+
+        let mut conn = db::connect(&ws.config.db_path).expect("connect");
+        let model_id = models::find_all(&mut conn).unwrap()[0].id;
+        let model_flights = flights::find_by_model(&mut conn, model_id).unwrap();
+        assert_eq!(model_flights.len(), 2);
+        let ids: Vec<i64> = model_flights.iter().map(|f| f.id).collect();
+        flights::merge_flights(&mut conn, &ids).expect("manual merge");
+        assert_eq!(flights::find_by_model(&mut conn, model_id).unwrap().len(), 1);
+        drop(conn);
+
+        // Re-importing the absorbed second CSV (or both CSVs) creates 0 duplicates.
+        let imp3 = start_edge_tx_import(&ws.config, &[f2]).expect("imp3");
+        run_edge_tx_pipeline(&ws.config, imp3, no_cancel(), None).expect("run imp3");
+        let mut conn = db::connect(&ws.config.db_path).expect("connect after imp3");
+        assert_eq!(flights::find_by_model(&mut conn, model_id).unwrap().len(), 1);
+        let rec3 = db::imports::find(&mut conn, imp3).unwrap().unwrap();
+        assert_eq!(rec3.counts.flights, 0);
     }
 }

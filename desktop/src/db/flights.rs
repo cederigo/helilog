@@ -9,7 +9,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
-use super::schema::{battery, flight, flight_telemetry_point, model};
+use super::schema::{battery, flight, flight_source, flight_telemetry_point, model};
 use super::DbError;
 use crate::db::batteries::Battery;
 use crate::db::models::{ModelRef, normalize_model_name};
@@ -349,6 +349,27 @@ pub fn find_page(
     })
 }
 
+/// 1-based chronological flight number for `flight_id` among all flights of `model_id`
+/// (ordered by `date ASC, id ASC`).
+pub fn flight_number_for_model(
+    conn: &mut SqliteConnection,
+    model_id: i64,
+    flight_id: i64,
+    flight_date: NaiveDateTime,
+) -> Result<i64, DbError> {
+    let count = flight::table
+        .filter(
+            flight::model_id.eq(model_id).and(
+                flight::date
+                    .lt(flight_date)
+                    .or(flight::date.eq(flight_date).and(flight::id.le(flight_id))),
+            ),
+        )
+        .count()
+        .get_result::<i64>(conn)?;
+    Ok(count.max(1))
+}
+
 /// All telemetry points for `flight_id`, ordered chronologically (`timestamp ASC`).
 pub fn find_telemetry(
     conn: &mut SqliteConnection,
@@ -657,6 +678,12 @@ pub fn merge_flights(conn: &mut SqliteConnection, ids: &[i64]) -> Result<i64, Db
         )
         .set(flight_telemetry_point::flight_id.eq(survivor_id))
         .execute(tx)?;
+
+        // Preserve every merged flight's source fingerprint(s) on the survivor so
+        // re-importing the source logs never recreates the absorbed flight(s).
+        diesel::update(flight_source::table.filter(flight_source::flight_id.eq_any(&loser_ids)))
+            .set(flight_source::flight_id.eq(survivor_id))
+            .execute(tx)?;
 
         diesel::delete(flight::table.filter(flight::id.eq_any(&loser_ids))).execute(tx)?;
 
@@ -1076,5 +1103,25 @@ mod tests {
         // Missing flight or target model returns an error.
         assert!(reassign_model(conn, 999, 2).is_err());
         assert!(reassign_model(conn, 10, 999).is_err());
+    }
+
+    #[test]
+    fn flight_number_for_model_counts_chronologically_per_model() {
+        let db = TempDb::new("flights-ordinal");
+        let conn = &mut db.connect();
+        insert_model(conn, 1, "Logo 700");
+        insert_model(conn, 2, "Oxy 3");
+
+        insert_flight(conn, 1, 10, day(1), 300, None, None);
+        insert_flight(conn, 2, 11, day(2), 250, None, None);
+        insert_flight(conn, 1, 12, day(3), 310, None, None);
+        insert_flight(conn, 1, 13, day(3), 320, None, None);
+        insert_flight(conn, 1, 14, day(5), 330, None, None);
+
+        assert_eq!(flight_number_for_model(conn, 1, 10, day(1)).unwrap(), 1);
+        assert_eq!(flight_number_for_model(conn, 2, 11, day(2)).unwrap(), 1);
+        assert_eq!(flight_number_for_model(conn, 1, 12, day(3)).unwrap(), 2);
+        assert_eq!(flight_number_for_model(conn, 1, 13, day(3)).unwrap(), 3);
+        assert_eq!(flight_number_for_model(conn, 1, 14, day(5)).unwrap(), 4);
     }
 }

@@ -46,6 +46,22 @@ pub fn date(value: NaiveDateTime) -> String {
         .to_string()
 }
 
+/// Stored UTC naive timestamps → local `"Aug 2025"` for model hero banner subtitles.
+pub fn month_year(value: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&value)
+        .format("%b %Y")
+        .to_string()
+}
+
+/// Stored UTC naive timestamps → local `"Dec 20, 2026 · 16:42"` for flight hero banners.
+pub fn flight_banner_timestamp(value: NaiveDateTime) -> String {
+    Local
+        .from_utc_datetime(&value)
+        .format("%b %d, %Y · %H:%M")
+        .to_string()
+}
+
 /// Local calendar date for activity tooltips and headings: `"Sun, 20 Dec 2026"`.
 pub fn naive_date_long(date: NaiveDate) -> String {
     date.format("%a, %d %b %Y").to_string()
@@ -128,6 +144,35 @@ fn em_dash() -> String {
 /// `"5 days"`, or `"< 1 day"`.
 pub fn model_age(first_flight: NaiveDateTime) -> String {
     model_age_as_of(first_flight, Local::now().date_naive())
+}
+
+/// Compact aviation-style age for hero banner subtitles, e.g. `"1y 4m"`, `"3m 11d"`,
+/// `"14d"`, or `"< 1d"`.
+pub fn model_age_short(first_flight: NaiveDateTime) -> String {
+    model_age_short_as_of(first_flight, Local::now().date_naive())
+}
+
+/// Pure helper for [`model_age_short`] accepting an explicit local `today` date for testing.
+pub fn model_age_short_as_of(first_flight: NaiveDateTime, today: NaiveDate) -> String {
+    let first_date = Local.from_utc_datetime(&first_flight).date_naive();
+    let (years, months, days) = calendar_diff(first_date, today);
+    if years >= 1 {
+        if months == 0 {
+            format!("{years}y")
+        } else {
+            format!("{years}y {months}m")
+        }
+    } else if months >= 1 {
+        if days == 0 {
+            format!("{months}m")
+        } else {
+            format!("{months}m {days}d")
+        }
+    } else if days >= 1 {
+        format!("{days}d")
+    } else {
+        "< 1d".to_owned()
+    }
 }
 
 /// Pure helper for [`model_age`] accepting an explicit local `today` date for testing.
@@ -223,5 +268,9 @@ mod tests {
             model_age_as_of(local_noon_utc(2024, 9, 1), today),
             "2 years, 3 months"
         );
+        assert_eq!(model_age_short_as_of(local_noon_utc(2026, 12, 21), today), "< 1d");
+        assert_eq!(model_age_short_as_of(local_noon_utc(2026, 12, 7), today), "14d");
+        assert_eq!(model_age_short_as_of(local_noon_utc(2026, 9, 10), today), "3m 11d");
+        assert_eq!(model_age_short_as_of(local_noon_utc(2024, 9, 1), today), "2y 3m");
     }
 }

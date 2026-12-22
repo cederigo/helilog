@@ -8,6 +8,7 @@
 //! over unchanged; see [`progress::ProgressReporter`].
 
 pub mod edgetx;
+pub mod fingerprint;
 pub mod metrics;
 pub mod persist;
 pub mod progress;

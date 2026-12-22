@@ -31,6 +31,7 @@ use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
 
+use super::fingerprint::edgetx_fingerprint;
 use super::metrics::{
     ContinuationNext, ContinuationPrev, count_spin_seconds, is_continuation_flight,
     summarize_telemetry,
@@ -198,6 +199,7 @@ pub fn parse_edgetx_file(filename: &str, content: &str) -> Option<ParsedFlight> 
         telemetry: if esc_based { telemetry } else { Vec::new() },
         battery_name: None,
         source_id: None,
+        fingerprints: vec![edgetx_fingerprint(content.as_bytes())],
     };
 
     if esc_based {
@@ -271,6 +273,12 @@ fn merge_two_flights(prev: &ParsedFlight, next: &ParsedFlight) -> ParsedFlight {
         .cloned()
         .collect();
     let summary = summarize_telemetry(&telemetry);
+    let mut fingerprints = prev.fingerprints.clone();
+    for fp in &next.fingerprints {
+        if !fingerprints.contains(fp) {
+            fingerprints.push(fp.clone());
+        }
+    }
     let mut merged = ParsedFlight {
         date: prev.date,
         duration: count_spin_seconds(&telemetry),
@@ -286,6 +294,7 @@ fn merge_two_flights(prev: &ParsedFlight, next: &ParsedFlight) -> ParsedFlight {
             .clone()
             .or_else(|| next.battery_name.clone()),
         source_id: prev.source_id.clone().or_else(|| next.source_id.clone()),
+        fingerprints,
     };
     if (prev.min_voltage.is_some() || next.min_voltage.is_some()) && summary.min_voltage.is_some() {
         merged.min_voltage = summary.min_voltage;
@@ -385,11 +394,16 @@ pub fn parse_edgetx_dir(
                 files.len() as i64,
             )?;
         }
-        // Lossy UTF-8 like the backend's `readFileSync(…, 'utf8')` (Node replaces
-        // invalid sequences with U+FFFD instead of failing).
-        let content = String::from_utf8_lossy(&fs::read(dir.join(file))?).into_owned();
+        // Hash the exact raw file bytes for content-based flight deduplication,
+        // then decode lossy UTF-8 like the backend's `readFileSync(…, 'utf8')`.
+        let raw_bytes = fs::read(dir.join(file))?;
+        let fingerprint = edgetx_fingerprint(&raw_bytes);
+        let content = String::from_utf8_lossy(&raw_bytes).into_owned();
         match parse_edgetx_file(file, &content) {
-            Some(flight) => flights.push(flight),
+            Some(mut flight) => {
+                flight.fingerprints = vec![fingerprint];
+                flights.push(flight);
+            }
             None => skipped_files += 1,
         }
     }
@@ -711,6 +725,7 @@ mod tests {
                 telemetry: points,
                 battery_name: None,
                 source_id: None,
+                fingerprints: Vec::new(),
             }
         }
 

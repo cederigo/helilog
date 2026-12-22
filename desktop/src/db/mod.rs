@@ -22,6 +22,7 @@
 
 pub mod batteries;
 pub mod flights;
+pub mod import_rules;
 pub mod imports;
 pub mod models;
 pub mod schema;
@@ -109,6 +110,7 @@ pub fn open(path: &Path) -> Result<SqliteConnection, DbError> {
     }
     let mut conn = connect(path)?;
     conn.run_pending_migrations(MIGRATIONS)?;
+    import_rules::finalize_pending_migration_rules(&mut conn)?;
     Ok(conn)
 }
 
@@ -178,5 +180,51 @@ mod tests {
             .first(&mut migrated)
             .expect("read migrated format");
         assert_eq!(fmt, "vbar-cloud");
+    }
+
+    /// Migrating an existing database with pre-existing models backfills one
+    /// finalized `model_import_rule` alias per model using `normalize_source_key`.
+    #[test]
+    fn migration_backfills_import_aliases_for_existing_models() {
+        use diesel::connection::SimpleConnection;
+
+        let db = TempDb::empty("migrate-import-rules-backfill");
+        let mut conn = connect(db.path()).expect("connect");
+        conn.batch_execute(include_str!("migrations/20261219000000_init/up.sql"))
+            .expect("apply init ddl");
+        conn.batch_execute(include_str!(
+            "migrations/20261221000000_model_photos_and_vbar_format/up.sql"
+        ))
+        .expect("apply second migration ddl");
+        diesel::sql_query(
+            "CREATE TABLE __diesel_schema_migrations (version VARCHAR(50) PRIMARY KEY NOT NULL, run_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        )
+        .execute(&mut conn)
+        .expect("create diesel migrations table");
+        for ver in ["20261219000000", "20261221000000"] {
+            diesel::sql_query("INSERT INTO __diesel_schema_migrations (version) VALUES (?)")
+                .bind::<diesel::sql_types::Text, _>(ver)
+                .execute(&mut conn)
+                .expect("record migration");
+        }
+        diesel::sql_query(
+            "INSERT INTO model (id, name, created_at, updated_at) VALUES (1, 'Logo 700', '2026-12-20 00:00:00', '2026-12-20 00:00:00')",
+        )
+        .execute(&mut conn)
+        .expect("insert model 1");
+        diesel::sql_query(
+            "INSERT INTO model (id, name, created_at, updated_at) VALUES (2, 'GOOSKY S2', '2026-12-20 00:00:00', '2026-12-20 00:00:00')",
+        )
+        .execute(&mut conn)
+        .expect("insert model 2");
+        drop(conn);
+
+        let mut migrated = open(db.path()).expect("run pending migrations + finalize rules");
+        let rules = import_rules::list_all(&mut migrated).expect("list rules");
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].source_key, "gooskys2");
+        assert_eq!(rules[0].target_model_id, Some(2));
+        assert_eq!(rules[1].source_key, "logo700");
+        assert_eq!(rules[1].target_model_id, Some(1));
     }
 }
