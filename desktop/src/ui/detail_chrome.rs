@@ -29,6 +29,19 @@ pub const PILL_TEXT: TextStyle = TextStyle::new(12.0, 500.0).features("'tnum' 1"
 /// Tabular stat readout for detail KPI tiles.
 const KPI_VALUE: TextStyle = STAT_VALUE.features("'tnum' 1");
 
+/// Theme-invariant editorial dark overlay tones rendered directly over cover photographs.
+pub fn photo_scrim() -> Color {
+    Color::srgb_u8(0x0d, 0x0d, 0x0d)
+}
+
+pub fn photo_foreground() -> Color {
+    Color::srgb_u8(0xf6, 0xf7, 0xf9)
+}
+
+pub fn photo_border() -> Color {
+    Color::srgb_u8(0xff, 0xff, 0xff).alpha(0.22)
+}
+
 /// Top action bar positioned directly above the hero banner:
 /// `← BACK` on the left, `⚙ SETTINGS` (with optional quiet sky indicator dot) on the right.
 pub fn detail_top_bar(
@@ -47,9 +60,9 @@ pub fn detail_top_bar(
         .center_y()
         .radius(theme::RADIUS_CONTROL)
         .fill(p.background)
-        .hover_fill(p.accent)
+        .hover_fill(p.button_hover)
         .border(1.0, p.border)
-        .hover_border(p.sky)
+        .hover_border(p.secondary)
         .cursor(Cursor::Pointer)
         .on_press(on_settings)
         .child(text("⚙").font(CAPTION).color(p.foreground))
@@ -60,7 +73,7 @@ pub fn detail_top_bar(
             el().key("settings-badge-dot")
                 .size(7.0, 7.0)
                 .radius(4.0)
-                .fill(p.sky),
+                .fill(p.secondary),
         );
     }
 
@@ -89,7 +102,7 @@ pub fn cover_hero_banner(
     bottom_right: Option<El>,
 ) -> El {
     if let Some(img) = cover {
-        let bg_color = p.photo_scrim;
+        let bg_color = photo_scrim();
         let scrim = canvas_with(move |size, _| build_bottom_scrim(size, bg_color))
             .w_full()
             .h_full()
@@ -120,12 +133,12 @@ pub fn cover_hero_banner(
             .h(HERO_BANNER_HEIGHT)
             .radius(theme::RADIUS_CARD)
             .clip_rounded(theme::RADIUS_CARD)
-            .fill(p.photo_scrim)
+            .fill(bg_color)
             .border(1.0, p.border)
             .child(
                 el().w_full()
                     .h_full()
-                    .fill(p.photo_scrim)
+                    .fill(bg_color)
                     .pixels_fit(img.pixels(), SurfaceFit::Fill),
             )
             .child(scrim)
@@ -189,13 +202,13 @@ pub fn banner_pill(
 ) -> El {
     let (fill, border, hover_fill, hover_border) = if over_photo {
         (
-            p.photo_pill_bg,
-            p.photo_border,
-            p.photo_pill_hover_bg,
-            p.photo_sky,
+            photo_scrim().alpha(0.76),
+            photo_border(),
+            photo_scrim().alpha(0.92),
+            p.photo_secondary(),
         )
     } else {
-        (p.background, p.border, p.row_hover, p.sky)
+        (p.background, p.border, p.row_hover, p.secondary)
     };
     let pill = row()
         .h(28.0)
@@ -311,7 +324,7 @@ pub fn settings_drawer_overlay(
         .key(backdrop_key)
         .w_full()
         .h_full()
-        .fill(p.drawer_scrim)
+        .fill(p.backdrop_scrim(false))
         .absolute(0.0, 0.0)
         .on_press(on_close)
         .child(spacer())

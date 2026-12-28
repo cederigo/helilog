@@ -17,7 +17,7 @@ use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::card;
 use crate::ui::detail_chrome::{
     HERO_TITLE, PILL_TEXT, banner_pill, cover_hero_banner, detail_top_bar, drawer_divider,
-    drawer_section_label, kpi_card, settings_drawer_overlay,
+    drawer_section_label, kpi_card, photo_border, photo_foreground, settings_drawer_overlay,
 };
 use crate::ui::flight_table::{FlightTableOptions, flight_table_with};
 use crate::ui::input::TextInput;
@@ -48,7 +48,7 @@ pub fn model_detail_screen(s: &State, p: &Palette) -> El {
                         .on_press(|s: &mut State| s.model_detail_back()),
                 ),
             )
-            .child(centered_note(&format!("Error: {msg}"), p.punch)),
+            .child(centered_note(&format!("Error: {msg}"), p.danger)),
         ModelDetailLoad::Ready(data) => model_detail_ready(s, data, p),
     }
 }
@@ -85,7 +85,7 @@ fn model_detail_ready(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             text(err.clone())
                 .key("model-photo-error-inline")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }
@@ -113,7 +113,8 @@ fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     };
 
     let (title_color, sub_color) = if has_cover {
-        (p.photo_foreground, p.photo_foreground.alpha(0.82))
+        let fg = photo_foreground();
+        (fg, fg.alpha(0.82))
     } else {
         (p.foreground, p.muted_foreground)
     };
@@ -131,7 +132,7 @@ fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         p,
         "model-hero-banner",
         data.cover_image.as_ref(),
-        p.sky,
+        p.secondary,
         bottom_left,
         Some(bottom_right),
     )
@@ -153,14 +154,14 @@ fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             .center()
             .gap(4.0)
             .fill(p.background.alpha(0.84))
-            .border(1.5, p.sky)
+            .border(1.5, p.secondary)
             .border_dash(6.0, 4.0)
             .radius(theme::RADIUS_CARD)
             .absolute(0.0, 0.0)
             .child(
                 text(format!("Drop photos to add to {}", model.name))
                     .font(BODY_MEDIUM)
-                    .color(p.sky),
+                    .color(p.secondary),
             )
             .child(
                 text("PNG, JPG, WebP, GIF, or BMP")
@@ -181,7 +182,7 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             return banner_pill(p, "Uploading…".to_owned(), p.muted_foreground, has_cover, false)
                 .key("model-hero-add-photo");
         }
-        return banner_pill(p, "+ Add cover photo".to_owned(), p.sky, has_cover, true)
+        return banner_pill(p, "+ Add cover photo".to_owned(), p.secondary, has_cover, true)
             .key("model-hero-add-photo")
             .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx));
     }
@@ -194,9 +195,9 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         for (idx, item) in data.photos.iter().take(max_thumbs).enumerate() {
             let photo_id = item.photo.id;
             let border_color = if idx == 0 {
-                p.neon
+                p.primary
             } else if has_cover {
-                p.photo_border
+                photo_border()
             } else {
                 p.border
             };
@@ -208,7 +209,7 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
                     .clip_rounded(theme::RADIUS_CONTROL)
                     .fill(p.background)
                     .border(1.5, border_color)
-                    .hover_border(if has_cover { p.photo_sky } else { p.sky })
+                    .hover_border(if has_cover { p.photo_secondary() } else { p.secondary })
                     .pixels_fit(img.pixels(), SurfaceFit::Fill)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| s.open_photo_lightbox(photo_id))
@@ -231,7 +232,7 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         format!("{count} photos")
     };
     let count_fg = if has_cover {
-        p.photo_foreground
+        photo_foreground()
     } else {
         p.foreground
     };
@@ -271,7 +272,7 @@ fn kpi_strip(data: &ModelDetailData, p: &Palette) -> El {
         Some(hours) => Some(format!("Every {}", format::maintenance_interval(Some(hours)))),
         None => Some("No interval set".to_owned()),
     };
-    let maint_accent = if maint_configured { p.neon } else { p.border };
+    let maint_accent = if maint_configured { p.primary } else { p.border };
 
     row()
         .key("model-kpi-strip")
@@ -283,7 +284,7 @@ fn kpi_strip(data: &ModelDetailData, p: &Palette) -> El {
             "Total Flights",
             total_flights.to_string(),
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -291,7 +292,7 @@ fn kpi_strip(data: &ModelDetailData, p: &Palette) -> El {
             "Flight Time",
             flight_time_str,
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -299,7 +300,7 @@ fn kpi_strip(data: &ModelDetailData, p: &Palette) -> El {
             "Last Flown",
             last_flown_str,
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -434,7 +435,7 @@ fn drawer_rename_section(s: &State, p: &Palette) -> El {
             text(err.clone())
                 .key("model-rename-error")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }
@@ -455,7 +456,7 @@ fn drawer_photos_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         text("+ Upload photos")
             .key("model-photo-upload")
             .font(CAPTION_BOLD)
-            .color(p.sky)
+            .color(p.secondary)
             .cursor(Cursor::Pointer)
             .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx))
     };
@@ -480,13 +481,13 @@ fn drawer_photos_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             text(err.clone())
                 .key("model-photo-error")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }
 
     if data.photos.is_empty() {
-        let border = if s.model_photo_hover { p.sky } else { p.border };
+        let border = if s.model_photo_hover { p.secondary } else { p.border };
         sec = sec.child(
             col()
                 .key("model-photo-empty-dropzone")
@@ -573,9 +574,9 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
                 .px(6.0)
                 .py(2.0)
                 .radius(theme::RADIUS_CONTROL)
-                .fill(p.neon)
+                .fill(p.primary)
                 .absolute(6.0, 6.0)
-                .child(text("COVER").font(COVER_BADGE).color(p.neon_foreground)),
+                .child(text("COVER").font(COVER_BADGE).color(p.primary_foreground)),
         );
     }
 
@@ -591,7 +592,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
                 text("Confirm")
                     .key(format!("model-photo-confirm-del-{photo_id}"))
                     .font(CAPTION_BOLD)
-                    .color(p.punch)
+                    .color(p.danger)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| s.delete_model_photo(photo_id)),
             )
@@ -614,7 +615,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
             text("Set cover")
                 .key(format!("model-photo-set-cover-{photo_id}"))
                 .font(CAPTION)
-                .color(p.sky)
+                .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.set_model_cover_photo(photo_id))
         };
@@ -627,7 +628,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
             text("Delete")
                 .key(format!("model-photo-del-{photo_id}"))
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.toggle_model_photo_delete_confirm(photo_id))
         };
@@ -643,7 +644,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
             .child(del_action)
     };
 
-    let tile_border = if is_cover { p.neon } else { p.border };
+    let tile_border = if is_cover { p.primary } else { p.border };
 
     col()
         .key(format!("model-photo-tile-{photo_id}"))
@@ -653,7 +654,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
         .clip_rounded(theme::RADIUS_CARD)
         .fill(p.background)
         .border(1.0, tile_border)
-        .hover_border(p.sky)
+        .hover_border(p.secondary)
         .child(preview_wrap)
         .child(el().w_full().h(1.0).fill(p.border))
         .child(footer)
@@ -730,7 +731,7 @@ fn drawer_aliases_section(s: &State, data: &ModelDetailData, p: &Palette) -> El 
             text(err.clone())
                 .key("model-alias-error")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }
@@ -787,7 +788,7 @@ fn drawer_danger_section(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         .key("drawer-danger-section")
         .w_full()
         .gap(8.0)
-        .child(drawer_section_label("Danger Zone", p.punch))
+        .child(drawer_section_label("Danger Zone", p.danger))
         .child(text(desc).font(CAPTION).color(p.muted_foreground).wrap())
         .child(row().pt(2.0).child(trigger))
 }
@@ -810,7 +811,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
             text("← Back to Model Settings")
                 .key("model-delete-back")
                 .font(CAPTION_BOLD)
-                .color(p.sky)
+                .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut State| s.cancel_model_delete()),
         )
@@ -850,7 +851,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
 
         // Option 1: Transfer flights to another model.
         let transfer_selected = has_other_models && s.model_delete_mode == ModelDeleteMode::Transfer;
-        let transfer_border = if transfer_selected { p.sky } else { p.border };
+        let transfer_border = if transfer_selected { p.secondary } else { p.border };
         let transfer_dot = if transfer_selected { "●" } else { "○" };
         let mut transfer_body = col()
             .grow(1.0)
@@ -887,7 +888,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
                 .unwrap_or_else(|| "Select model…".to_owned());
             let chevron = if s.model_delete_target_menu_open { "▴" } else { "▾" };
             let picker_border = if s.model_delete_target_menu_open {
-                p.sky
+                p.secondary
             } else {
                 p.border
             };
@@ -901,7 +902,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
                 .fill(p.card)
                 .hover_fill(p.row_hover)
                 .border(1.0, picker_border)
-                .hover_border(p.sky)
+                .hover_border(p.secondary)
                 .radius(theme::RADIUS_CONTROL)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut State| {
@@ -956,7 +957,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
             .child(
                 text(transfer_dot)
                     .font(BODY)
-                    .color(if transfer_selected { p.sky } else { p.muted_foreground }),
+                    .color(if transfer_selected { p.secondary } else { p.muted_foreground }),
             )
             .child(transfer_body);
 
@@ -971,7 +972,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
         // Option 2: Delete all flights along with the model.
         let delete_flights_selected = s.model_delete_mode == ModelDeleteMode::DeleteFlights;
         let delete_flights_border = if delete_flights_selected {
-            p.punch.alpha(0.8)
+            p.danger.alpha(0.8)
         } else {
             p.border
         };
@@ -1020,7 +1021,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
                 text(delete_flights_dot)
                     .font(BODY)
                     .color(if delete_flights_selected {
-                        p.punch
+                        p.danger
                     } else {
                         p.muted_foreground
                     }),
@@ -1040,7 +1041,7 @@ fn delete_confirm_drawer_view(s: &State, data: &ModelDetailData, p: &Palette) ->
         panel = panel.child(
             text(err.clone())
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap()
                 .key("model-delete-error"),
         );
@@ -1106,8 +1107,8 @@ fn checkbox_row(
     label: String,
     on_toggle: fn(&mut State),
 ) -> El {
-    let box_fill = if checked { p.sky } else { p.background };
-    let box_border = if checked { p.sky } else { p.border };
+    let box_fill = if checked { p.secondary } else { p.background };
+    let box_border = if checked { p.secondary } else { p.border };
     let mark = if checked { "✓" } else { "" };
     row()
         .key(key)
@@ -1125,7 +1126,7 @@ fn checkbox_row(
                 .radius(4.0)
                 .fill(box_fill)
                 .border(1.0, box_border)
-                .child(text(mark).font(CAPTION_BOLD).color(p.sky_foreground)),
+                .child(text(mark).font(CAPTION_BOLD).color(p.secondary_foreground())),
         )
         .child(
             text(label)
@@ -1182,11 +1183,11 @@ pub fn model_delete_target_dropdown_overlay(s: &State, p: &Palette) -> Option<(E
                 .hover_fill(p.row_hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.set_model_delete_target(target_id))
-                .child(text(check).font(CAPTION).color(p.sky).w(12.0))
+                .child(text(check).font(CAPTION).color(p.secondary).w(12.0))
                 .child(
                     text(model.name.clone())
                         .font(if selected { BODY_MEDIUM } else { BODY })
-                        .color(if selected { p.sky } else { p.foreground }),
+                        .color(if selected { p.secondary } else { p.foreground }),
                 ),
         );
     }
@@ -1254,9 +1255,9 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
                 .px(6.0)
                 .py(2.0)
                 .radius(theme::RADIUS_CONTROL)
-                .fill(p.neon.alpha(0.16))
-                .border(1.0, p.neon_text.alpha(0.45))
-                .child(text("COVER").font(COVER_BADGE).color(p.neon_text)),
+                .fill(p.primary.alpha(0.16))
+                .border(1.0, p.primary_text.alpha(0.45))
+                .child(text("COVER").font(COVER_BADGE).color(p.primary_text)),
         );
     }
 
@@ -1355,7 +1356,7 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
-            .fill(p.lightbox_scrim)
+            .fill(p.backdrop_scrim(true))
             .absolute(0.0, 0.0)
             .on_press(|s: &mut State| s.close_photo_lightbox())
             .child(modal),

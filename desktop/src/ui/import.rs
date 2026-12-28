@@ -134,7 +134,7 @@ fn source_card(p: &Palette, title: &str, description: &str, on_select: Option<fn
     let mut card = card::card(p, true)
         .grow(1.0)
         .min_w(0.0)
-        .hover_border(p.sky)
+        .hover_border(p.secondary)
         .child(
             col()
                 .w_full()
@@ -234,7 +234,7 @@ fn import_rule_row(
                 text(model_name.clone())
                     .key(format!("rule-model-link-{rule_id}"))
                     .font(BODY_MEDIUM)
-                    .color(p.sky)
+                    .color(p.secondary)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| s.open_model_detail(model_id)),
             ),
@@ -249,7 +249,7 @@ fn import_rule_row(
     let action_color = if rule.target_model_id.is_none() {
         p.foreground
     } else {
-        p.punch
+        p.danger
     };
 
     row()
@@ -484,7 +484,7 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .key(format!("warning-{import_id}-{i}"))
                 .w_full()
                 .gap(8.0)
-                .child(text("•").font(CAPTION).color(p.neon_text))
+                .child(text("•").font(CAPTION).color(p.primary_text))
                 .child(
                     text(warning.clone())
                         .font(CAPTION)
@@ -508,8 +508,8 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .gap(6.0)
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.background)
-                .border(1.0, p.neon_text.alpha(0.35))
-                .child(text("WARNINGS").font(SECTION).color(p.neon_text))
+                .border(1.0, p.primary_text.alpha(0.35))
+                .child(text("WARNINGS").font(SECTION).color(p.primary_text))
                 .child(items),
         )
 }
@@ -553,7 +553,7 @@ fn history_actions(
             .child(
                 text_link(
                     "Confirm delete",
-                    p.punch,
+                    p.danger,
                     true,
                     move |s: &mut State| s.delete_import(id),
                 )
@@ -574,7 +574,7 @@ fn history_actions(
         let label = format!("{} {arrow}", warnings_label(warning_count));
         actions = actions.child(
             badge(p, &label, BadgeTone::Warning)
-                .hover_border(p.neon_text)
+                .hover_border(p.primary_text)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.toggle_warnings(id))
                 .key(format!("actions-warnings-{id}")),
@@ -584,7 +584,7 @@ fn history_actions(
     match record.status {
         ImportStatus::Running => {
             actions = actions.child(
-                text_link("Stop", p.punch, true, move |s: &mut State| s.stop_import(id))
+                text_link("Stop", p.danger, true, move |s: &mut State| s.stop_import(id))
                     .key(format!("history-stop-{id}")),
             );
         }
@@ -609,7 +609,7 @@ fn history_actions(
             actions = actions.child(
                 text_link(
                     "Delete",
-                    p.punch,
+                    p.danger,
                     can_delete,
                     move |s: &mut State| s.toggle_delete_confirm(id),
                 )
@@ -635,7 +635,7 @@ fn history_actions(
             actions = actions.child(
                 text_link(
                     "Delete",
-                    p.punch,
+                    p.danger,
                     can_delete,
                     move |s: &mut State| s.toggle_delete_confirm(id),
                 )
@@ -691,10 +691,10 @@ enum BadgeTone {
 fn badge(p: &Palette, label: &str, tone: BadgeTone) -> El {
     let (border, fg) = match tone {
         BadgeTone::Outline => (p.border, p.foreground),
-        BadgeTone::Running => (p.sky, p.sky),
-        BadgeTone::Error => (p.punch.alpha(0.5), p.punch),
+        BadgeTone::Running => (p.secondary, p.secondary),
+        BadgeTone::Error => (p.danger.alpha(0.5), p.danger),
         BadgeTone::Stopped => (p.border, p.muted_foreground),
-        BadgeTone::Warning => (p.neon_text.alpha(0.5), p.neon_text),
+        BadgeTone::Warning => (p.primary_text.alpha(0.5), p.primary_text),
     };
     row()
         .w_fit()
@@ -711,7 +711,7 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
     let mut box_ = col()
         .w_full()
         .radius(theme::RADIUS_CARD)
-        .border(1.0, if destructive { p.punch } else { p.border })
+        .border(1.0, if destructive { p.danger } else { p.border })
         .px(16.0)
         .py(16.0)
         .gap(4.0);
@@ -719,13 +719,13 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
         box_ = box_.child(
             text(title.to_owned())
                 .font(BODY_BOLD)
-                .color(if destructive { p.punch } else { p.foreground }),
+                .color(if destructive { p.danger } else { p.foreground }),
         );
     }
     box_ = box_.child(
         text(body.to_owned())
             .font(BODY)
-            .color(if destructive { p.punch } else { p.muted_foreground }),
+            .color(if destructive { p.danger } else { p.muted_foreground }),
     );
     box_
 }
@@ -854,9 +854,9 @@ fn field(p: &Palette, label: &str, control: El, hint: Option<&str>) -> El {
 // ---------------------------------------------------------------------------
 
 fn edgetx_form(s: &State, p: &Palette) -> El {
-    let zone_border = if s.edgetx_hover { p.sky } else { p.border };
+    let zone_border = if s.edgetx_hover { p.secondary } else { p.border };
     let zone_fill = if s.edgetx_hover {
-        p.accent.alpha(0.1)
+        p.secondary.alpha(0.1)
     } else {
         Color::TRANSPARENT
     };
@@ -1080,8 +1080,8 @@ fn edgetx_selection_section(s: &State, p: &Palette) -> El {
 
     if !s.edgetx_scanning && imported_count > 0 {
         let checked = s.edgetx_include_already_imported;
-        let box_fill = if checked { p.sky } else { p.background };
-        let box_border = if checked { p.sky } else { p.border };
+        let box_fill = if checked { p.secondary } else { p.background };
+        let box_border = if checked { p.secondary } else { p.border };
         let mark = if checked { "✓" } else { "" };
         section = section.child(
             row()

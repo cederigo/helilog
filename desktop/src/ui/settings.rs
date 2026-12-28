@@ -43,9 +43,9 @@ pub fn settings_screen(s: &State, p: &Palette) -> El {
                 .gap(4.0)
                 .radius(theme::RADIUS_CARD)
                 .fill(p.card)
-                .border(1.0, p.punch)
-                .child(text("Could not save theme preference").font(BODY_BOLD).color(p.punch))
-                .child(text(err.clone()).font(CAPTION).color(p.punch).wrap()),
+                .border(1.0, p.danger)
+                .child(text("Could not save theme preference").font(BODY_BOLD).color(p.danger))
+                .child(text(err.clone()).font(CAPTION).color(p.danger).wrap()),
         );
     }
 
@@ -103,7 +103,7 @@ fn theme_card(p: &Palette, preset: ThemePreset, active: bool) -> El {
     let preview_palette = theme::palette_for_id(preset.id);
     let mode_label = if preset.is_light() { "LIGHT" } else { "DARK" };
     let border_width = if active { 2.0 } else { 1.0 };
-    let border_color = if active { p.sky } else { p.border };
+    let border_color = if active { p.secondary } else { p.border };
 
     // Show the 2 seed colors that drive the entire derived palette.
     let seed_dots = row()
@@ -146,9 +146,9 @@ fn theme_card(p: &Palette, preset: ThemePreset, active: bool) -> El {
                 .px(6.0)
                 .py(2.0)
                 .radius(theme::RADIUS_CONTROL)
-                .fill(p.sky.alpha(0.14))
-                .border(1.0, p.sky.alpha(0.55))
-                .child(text("ACTIVE").font(BADGE_TEXT).color(p.sky)),
+                .fill(p.secondary.alpha(0.14))
+                .border(1.0, p.secondary.alpha(0.55))
+                .child(text("ACTIVE").font(BADGE_TEXT).color(p.secondary)),
         );
     }
 
@@ -160,7 +160,7 @@ fn theme_card(p: &Palette, preset: ThemePreset, active: bool) -> El {
         .fill(p.background)
         .hover_fill(p.row_hover)
         .border(border_width, border_color)
-        .hover_border(p.sky)
+        .hover_border(p.secondary)
         .radius(theme::RADIUS_CARD)
         .clip_rounded(theme::RADIUS_CARD)
         .cursor(Cursor::Pointer)
@@ -197,7 +197,7 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
         .center_y()
         .justify_between()
         .fill(tp.card)
-        .child(text("HELILOG").font(PREVIEW_LOGO).color(tp.neon_text))
+        .child(text("HELILOG").font(PREVIEW_LOGO).color(tp.primary_text))
         .child(
             row()
                 .gap(6.0)
@@ -213,7 +213,7 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
         .border(1.0, tp.border)
         .radius(theme::RADIUS_CONTROL)
         .clip_rounded(theme::RADIUS_CONTROL)
-        .child(el().w_full().h(2.0).fill(tp.sky))
+        .child(el().w_full().h(2.0).fill(tp.secondary))
         .child(
             col()
                 .px(8.0)
@@ -226,22 +226,22 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
     let streak_tile = col()
         .grow(1.0)
         .min_w(0.0)
-        .fill(tp.streak_active_bg)
-        .border(1.0, tp.neon_text.alpha(0.38))
+        .fill(tp.streak_active_bg())
+        .border(1.0, tp.primary_text.alpha(0.38))
         .radius(theme::RADIUS_CONTROL)
         .clip_rounded(theme::RADIUS_CONTROL)
-        .child(el().w_full().h(2.0).fill(tp.neon))
+        .child(el().w_full().h(2.0).fill(tp.primary))
         .child(
             col()
                 .px(8.0)
                 .py(6.0)
                 .gap(2.0)
-                .child(text("STREAK").font(PREVIEW_LABEL).color(tp.neon_text))
-                .child(text("6d").font(PREVIEW_VALUE).color(tp.neon_text)),
+                .child(text("STREAK").font(PREVIEW_LABEL).color(tp.primary_text))
+                .child(text("6d").font(PREVIEW_VALUE).color(tp.primary_text)),
         );
 
     let mut heatmap_strip = row().center_y().gap(3.0);
-    for (idx, &level_color) in tp.heatmap_levels.iter().enumerate() {
+    for (idx, &level_color) in tp.heatmap_levels().iter().enumerate() {
         heatmap_strip = heatmap_strip.child(
             el().key(format!("preview-{id}-hm-{idx}"))
                 .size(10.0, 10.0)
@@ -262,8 +262,8 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
                 .fill(tp.primary)
                 .child(text("LOG").font(PREVIEW_BTN).color(tp.primary_foreground)),
         )
-        .child(el().size(10.0, 10.0).radius(5.0).fill(tp.sky))
-        .child(el().size(10.0, 10.0).radius(5.0).fill(tp.punch));
+        .child(el().size(10.0, 10.0).radius(5.0).fill(tp.secondary))
+        .child(el().size(10.0, 10.0).radius(5.0).fill(tp.danger));
 
     let mini_footer = row()
         .w_full()

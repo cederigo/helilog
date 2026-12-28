@@ -76,7 +76,7 @@ impl TextInput {
             .fill(p.background)
             .border(1.0, p.border)
             .radius(theme::RADIUS_CONTROL)
-            .focus_within_ring(1.0, -1.0, p.sky)
+            .focus_within_ring(1.0, -1.0, p.secondary)
             .cursor(Cursor::Text)
             .on_background_press(move |_s: &mut State, tx: &mut Tx| tx.focus(key, true))
             .child(inner)

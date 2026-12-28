@@ -4008,11 +4008,11 @@ mod tests {
 
         let (_db, mut s) = state_on("theme-selection");
         assert_eq!(s.active_theme_id(), theme::DEFAULT_THEME_ID);
-        assert!(!s.active_palette().is_light);
+        assert!(!s.active_palette().is_light());
 
         s.set_theme(theme::THEME_GOOSKY_LIGHT_ID);
         assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_LIGHT_ID);
-        assert!(s.active_palette().is_light);
+        assert!(s.active_palette().is_light());
         assert_eq!(s.theme_save_error, None);
 
         let reloaded = Config::load_from(s.config.data_dir.clone());
@@ -4020,10 +4020,10 @@ mod tests {
 
         s.set_theme(theme::THEME_GOOSKY_DARK_ID);
         assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_DARK_ID);
-        assert!(!s.active_palette().is_light);
+        assert!(!s.active_palette().is_light());
 
         s.set_theme(theme::THEME_LOGO_700_LIGHT_ID);
         assert_eq!(s.active_theme_id(), theme::THEME_LOGO_700_LIGHT_ID);
-        assert!(s.active_palette().is_light);
+        assert!(s.active_palette().is_light());
     }
 }

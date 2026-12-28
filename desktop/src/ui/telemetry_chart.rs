@@ -165,7 +165,7 @@ pub fn telemetry_chart_card(
             text("Reset zoom")
                 .key("chart-reset-zoom")
                 .font(CAPTION)
-                .color(p.sky)
+                .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut State| s.flight_chart.reset_zoom()),
         );
@@ -203,7 +203,7 @@ fn legend_row(p: &Palette, chart: &TelemetryChartState) -> El {
     for (idx, spec) in SERIES.iter().enumerate() {
         let active = chart.visible[idx];
         let swatch_color = if active {
-            spec.color(p.is_light)
+            spec.color(p.is_light())
         } else {
             p.muted_foreground.alpha(0.35)
         };
@@ -234,7 +234,7 @@ fn plot_area(
 ) -> El {
     let plot_points = Arc::clone(points);
     let chart_copy = *chart;
-    let is_light = p.is_light;
+    let is_light = p.is_light();
     let grid_color = p.border.alpha(0.45);
     let axis_color = p.muted_foreground.alpha(0.6);
     let crosshair_color = p.muted_foreground.alpha(0.75);
@@ -383,7 +383,7 @@ fn tooltip_box(p: &Palette, sample: &TelemetryPoint, chart: &TelemetryChartState
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(spec.color(p.is_light)))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(spec.color(p.is_light())))
                 .child(text(spec.name).font(CAPTION).color(p.muted_foreground))
                 .child(spacer())
                 .child(
@@ -432,9 +432,9 @@ fn range_slider(
     let bg = p.background;
     let border = p.border;
     let spark_color = p.muted_foreground.alpha(0.35);
-    let window_fill = p.sky.alpha(0.16);
-    let window_edge = p.sky.alpha(0.75);
-    let handle_fill = p.sky;
+    let window_fill = p.secondary.alpha(0.16);
+    let window_edge = p.secondary.alpha(0.75);
+    let handle_fill = p.secondary;
 
     canvas_with(move |size, _| {
         build_slider_shape(

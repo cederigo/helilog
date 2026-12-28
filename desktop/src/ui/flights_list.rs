@@ -25,7 +25,7 @@ pub fn flights_list_screen(s: &State, p: &Palette) -> El {
         FlightsListLoad::Error(msg) => col()
             .w_full()
             .gap(12.0)
-            .child(centered_note(&format!("Error: {msg}"), p.punch))
+            .child(centered_note(&format!("Error: {msg}"), p.danger))
             .child(
                 row().w_full().center().child(
                     button(p, "Retry", Variant::Outline)
@@ -111,13 +111,13 @@ fn model_option_row(
         .child(
             text(check)
                 .font(CAPTION)
-                .color(p.sky)
+                .color(p.secondary)
                 .w(12.0),
         )
         .child(
             text(label.to_owned())
                 .font(if selected { BODY_MEDIUM } else { BODY })
-                .color(if selected { p.sky } else { p.foreground }),
+                .color(if selected { p.secondary } else { p.foreground }),
         )
 }
 
@@ -224,7 +224,7 @@ fn model_filter_picker(s: &State, models: &[ModelRef], p: &Palette) -> El {
         .map(|m| m.name.clone())
         .unwrap_or_else(|| "All models".to_owned());
 
-    let border_color = if s.flights_model_menu_open { p.sky } else { p.border };
+    let border_color = if s.flights_model_menu_open { p.secondary } else { p.border };
     let chevron = if s.flights_model_menu_open { "▴" } else { "▾" };
 
     row()
@@ -237,7 +237,7 @@ fn model_filter_picker(s: &State, models: &[ModelRef], p: &Palette) -> El {
         .fill(p.background)
         .hover_fill(p.row_hover)
         .border(1.0, border_color)
-        .hover_border(p.sky)
+        .hover_border(p.secondary)
         .radius(theme::RADIUS_CONTROL)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut State| {

@@ -125,7 +125,7 @@ fn dashboard(s: &State, p: &Palette) -> El {
         DashboardLoad::Error(msg) => col()
             .w_full()
             .gap(12.0)
-            .child(centered_note(&format!("Error: {msg}"), p.punch))
+            .child(centered_note(&format!("Error: {msg}"), p.danger))
             .child(
                 button(p, "Retry", Variant::Outline)
                     .on_press(|s: &mut State| s.refresh_dashboard()),
@@ -208,7 +208,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
                 .w_full()
                 .py(32.0)
                 .center()
-                .child(text(format!("Error: {msg}")).font(theme::BODY).color(p.punch)),
+                .child(text(format!("Error: {msg}")).font(theme::BODY).color(p.danger)),
         ),
         DayFlightsLoad::Ready(date, flights) => {
             if flights.is_empty() {
@@ -258,7 +258,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
             text("Latest")
                 .key("jump-latest-day")
                 .font(CAPTION)
-                .color(p.sky)
+                .color(p.secondary)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(|s: &mut State| s.select_latest_activity_day()),
         );
@@ -267,7 +267,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
         text("View All")
             .key("view-all-flights")
             .font(CAPTION)
-            .color(p.sky)
+            .color(p.secondary)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State| s.open_flights()),
     );

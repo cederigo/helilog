@@ -22,7 +22,7 @@ pub fn card(p: &Palette, accent: bool) -> El {
         .radius(theme::RADIUS_CARD)
         .clip_rounded(theme::RADIUS_CARD);
     if accent {
-        shell.child(el().w_full().h(3.0).fill(p.sky))
+        shell.child(el().w_full().h(3.0).fill(p.secondary))
     } else {
         shell
     }
@@ -53,10 +53,10 @@ pub fn stat_card(p: &Palette, label: &str, value: &str) -> El {
 /// bold current-streak readout.
 pub fn streak_stat_card(p: &Palette, current_days: i64, best_days: i64) -> El {
     let active = current_days > 0;
-    let bg = if active { p.streak_active_bg } else { p.card };
-    let border = if active { p.neon_text.alpha(0.38) } else { p.border };
-    let label_color = if active { p.neon_text } else { p.muted_foreground };
-    let value_color = if active { p.neon_text } else { p.foreground };
+    let bg = if active { p.streak_active_bg() } else { p.card };
+    let border = if active { p.primary_text.alpha(0.38) } else { p.border };
+    let label_color = if active { p.primary_text } else { p.muted_foreground };
+    let value_color = if active { p.primary_text } else { p.foreground };
 
     let best_badge = row()
         .h(20.0)
@@ -77,7 +77,7 @@ pub fn streak_stat_card(p: &Palette, current_days: i64, best_days: i64) -> El {
         .border(1.0, border)
         .radius(theme::RADIUS_CARD)
         .clip_rounded(theme::RADIUS_CARD)
-        .child(el().w_full().h(3.0).fill(p.neon))
+        .child(el().w_full().h(3.0).fill(p.primary))
         .child(
             col()
                 .w_full()
@@ -150,7 +150,7 @@ pub fn rank_row(p: &Palette, rank: usize, name: El, count: &str) -> El {
 pub fn link_name(p: &Palette, label: &str) -> El {
     text(label.to_owned())
         .font(BODY_MEDIUM)
-        .color(p.sky)
+        .color(p.secondary)
         .cursor(rune::Cursor::Pointer)
 }
 

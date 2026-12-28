@@ -10,7 +10,7 @@ use crate::state::{FlightDetailData, FlightDetailLoad, Route, State};
 use crate::ui::button::{Variant, button, disabled_button};
 use crate::ui::detail_chrome::{
     HERO_TITLE, banner_pill, cover_hero_banner, detail_top_bar, drawer_divider,
-    drawer_section_label, kpi_card, settings_drawer_overlay,
+    drawer_section_label, kpi_card, photo_foreground, settings_drawer_overlay,
 };
 use crate::ui::telemetry_chart::telemetry_chart_card;
 use crate::ui::theme::{self, BODY, BODY_MEDIUM, CAPTION, PARAGRAPH, Palette};
@@ -39,7 +39,7 @@ pub fn flight_detail_screen(s: &State, p: &Palette) -> El {
                         .on_press(|s: &mut State| s.flight_detail_back()),
                 ),
             )
-            .child(centered_note(&format!("Error: {msg}"), p.punch)),
+            .child(centered_note(&format!("Error: {msg}"), p.danger)),
         FlightDetailLoad::Ready(data) => flight_detail_ready(s, data, p),
     }
 }
@@ -90,14 +90,10 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
     let has_cover = data.cover_image.is_some();
 
     let (title_color, date_color, pill_link_color, pill_fg) = if has_cover {
-        (
-            p.photo_foreground,
-            p.photo_foreground.alpha(0.82),
-            p.photo_sky,
-            p.photo_foreground,
-        )
+        let fg = photo_foreground();
+        (fg, fg.alpha(0.82), p.photo_secondary(), fg)
     } else {
-        (p.foreground, p.muted_foreground, p.sky, p.foreground)
+        (p.foreground, p.muted_foreground, p.secondary, p.foreground)
     };
 
     let bottom_left = col()
@@ -150,7 +146,7 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
         p,
         "flight-hero-banner",
         data.cover_image.as_ref(),
-        p.sky,
+        p.secondary,
         bottom_left,
         Some(pills),
     )
@@ -159,7 +155,7 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
 fn kpi_strip(data: &FlightDetailData, p: &Palette) -> El {
     let flight = &data.flight;
     let charge_accent = if flight.charge_used.is_some() {
-        p.neon
+        p.primary
     } else {
         p.border
     };
@@ -174,7 +170,7 @@ fn kpi_strip(data: &FlightDetailData, p: &Palette) -> El {
             "Duration",
             format::duration(flight.duration),
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -182,7 +178,7 @@ fn kpi_strip(data: &FlightDetailData, p: &Palette) -> El {
             "Max RPM",
             format::rpm(flight.max_rpm),
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -190,7 +186,7 @@ fn kpi_strip(data: &FlightDetailData, p: &Palette) -> El {
             "Max Power",
             format::power(flight.max_power),
             None,
-            p.sky,
+            p.secondary,
         ))
         .child(kpi_card(
             p,
@@ -246,7 +242,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
     let can_pick = data.models.len() > 1 && !s.flight_reassign_busy;
     let chevron = if s.flight_model_menu_open { "▴" } else { "▾" };
     let picker_border = if s.flight_model_menu_open {
-        p.sky
+        p.secondary
     } else {
         p.border
     };
@@ -269,7 +265,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
     if can_pick {
         picker = picker
             .hover_fill(p.row_hover)
-            .hover_border(p.sky)
+            .hover_border(p.secondary)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut State| {
                 s.flight_model_menu_open = !s.flight_model_menu_open;
@@ -313,7 +309,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
             text(err.clone())
                 .key("flight-reassign-error")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }
@@ -362,11 +358,11 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
                 .hover_fill(p.row_hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.set_flight_reassign_target(model_id))
-                .child(text(check).font(CAPTION).color(p.sky).w(12.0))
+                .child(text(check).font(CAPTION).color(p.secondary).w(12.0))
                 .child(
                     text(model.name.clone())
                         .font(if selected { BODY_MEDIUM } else { BODY })
-                        .color(if selected { p.sky } else { p.foreground }),
+                        .color(if selected { p.secondary } else { p.foreground }),
                 ),
         );
     }
@@ -399,7 +395,7 @@ fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
                 row()
                     .center_y()
                     .gap(8.0)
-                    .child(el().size(7.0, 7.0).radius(4.0).fill(p.sky))
+                    .child(el().size(7.0, 7.0).radius(4.0).fill(p.secondary))
                     .child(drawer_section_label(
                         "Merge With Previous Flight",
                         p.foreground,
@@ -457,7 +453,7 @@ fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
             text(err.clone())
                 .key("merge-error")
                 .font(CAPTION)
-                .color(p.punch)
+                .color(p.danger)
                 .wrap(),
         );
     }

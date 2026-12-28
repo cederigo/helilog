@@ -20,7 +20,7 @@ pub fn top_nav(p: &Palette, active: Route) -> El {
             text("HeliLog")
                 .key("nav-logo")
                 .font(LOGO)
-                .color(p.neon_text)
+                .color(p.primary_text)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut crate::state::State| {
                     s.navigate_top_level(Route::Dashboard)

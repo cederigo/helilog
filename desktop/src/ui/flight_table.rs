@@ -113,7 +113,7 @@ fn data_row(p: &Palette, flight: &Flight, hide_model: bool) -> El {
             text(model_label)
                 .key(format!("flight-model-link-{flight_id}"))
                 .font(BODY_MEDIUM)
-                .color(p.sky)
+                .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.open_model_detail(model_id)),
         ));

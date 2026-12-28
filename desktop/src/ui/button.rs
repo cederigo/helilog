@@ -24,16 +24,17 @@ pub enum Variant {
 /// Callers attach behavior with [`El::on_press`](rune::El::on_press); the cursor is
 /// already a pointer. Labels are uppercased here (Rune has no `text-transform`).
 pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
+    let white = rune::Color::srgb_u8(0xff, 0xff, 0xff);
     let (fill, fg, hover, border) = match variant {
-        Variant::Primary => (p.primary, p.primary_foreground, p.primary_hover, None),
-        Variant::Outline => (p.background, p.foreground, p.accent, Some(p.border)),
-        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground, p.accent, None),
-        Variant::Danger => (p.punch, p.danger_foreground, p.punch.alpha(0.85), None),
+        Variant::Primary => (p.primary, p.primary_foreground, p.primary_hover(), None),
+        Variant::Outline => (p.background, p.foreground, p.button_hover, Some(p.border)),
+        Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground, p.button_hover, None),
+        Variant::Danger => (p.danger, white, p.danger.alpha(0.85), None),
         Variant::OutlineDanger => (
             p.background,
-            p.punch,
-            p.punch.alpha(0.14),
-            Some(p.punch.alpha(0.45)),
+            p.danger,
+            p.danger.alpha(0.14),
+            Some(p.danger.alpha(0.45)),
         ),
     };
     let mut btn = row()
@@ -54,15 +55,16 @@ pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
 /// The disabled look of [`button`]: the same shape at half opacity (`disabled:opacity-50`)
 /// with no pointer affordance and no hover — callers simply attach no [`El::on_press`].
 pub fn disabled_button(p: &Palette, label: &str, variant: Variant) -> El {
+    let white = rune::Color::srgb_u8(0xff, 0xff, 0xff);
     let (fill, fg, border) = match variant {
         Variant::Primary => (p.primary.alpha(0.5), p.primary_foreground.alpha(0.5), None),
         Variant::Outline => (p.background, p.foreground.alpha(0.5), Some(p.border)),
         Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground.alpha(0.5), None),
-        Variant::Danger => (p.punch.alpha(0.45), p.danger_foreground.alpha(0.65), None),
+        Variant::Danger => (p.danger.alpha(0.45), white.alpha(0.65), None),
         Variant::OutlineDanger => (
             p.background,
-            p.punch.alpha(0.45),
-            Some(p.punch.alpha(0.25)),
+            p.danger.alpha(0.45),
+            Some(p.danger.alpha(0.25)),
         ),
     };
     let mut btn = row()

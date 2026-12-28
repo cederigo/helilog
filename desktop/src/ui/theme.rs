@@ -1,9 +1,7 @@
 //! HeliLog theme system: every theme is defined by a minimal [`ThemeSpec`] —
-//! surface polarity (`Dark` / `Light`) plus just **two** colors (`primary` and
-//! `secondary`). Every remaining token in [`Palette`] (text-safe brand shades,
-//! hover fills, active streak tint, 5-level Flight Activity heatmap ramp,
-//! contrasting foregrounds, and photo overlays) is mathematically derived with
-//! WCAG contrast guarantees.
+//! surface polarity (`Dark` / `Light`) plus two brand colors (`primary` and
+//! `secondary`). [`Palette`] exposes 12 core semantic colors plus small helper
+//! methods for single-purpose derived tones (heatmap ramp, streak tint, scrims).
 
 use rune::Color;
 use rune::tok::TextStyle;
@@ -136,17 +134,13 @@ impl Rgb {
 }
 
 /// Minimal theme definition: surface polarity plus two main brand colors.
-///
-/// Everything else in [`Palette`] — readable text shades, hover surfaces,
-/// active streak card tint, 5-level Flight Activity heatmap ramp, button text
-/// contrast, and photo overlays — is derived by [`ThemeSpec::to_palette`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemeSpec {
     pub mode: ThemeMode,
-    /// Primary brand color: primary CTA buttons, wordmark, active streak card,
-    /// `COVER` badge, and the Flight Activity heatmap intensity ramp.
+    /// Primary brand color: primary buttons, wordmark, active streak, `COVER` badge,
+    /// and the Flight Activity heatmap ramp.
     pub primary: Rgb,
-    /// Secondary structural accent: stat card top bars, clickable links, focus
+    /// Secondary structural accent: stat card top stripes, clickable links, focus
     /// rings, active borders, checkboxes, and the telemetry zoom slider.
     pub secondary: Rgb,
 }
@@ -159,106 +153,157 @@ impl ThemeSpec {
     /// Derive the complete, contrast-safe [`Palette`] from this minimal spec.
     pub fn to_palette(self) -> Palette {
         let is_light = self.mode == ThemeMode::Light;
+        let (bg, card, border, fg, muted_fg, row_hover, danger) = neutral_tokens(self.mode);
 
-        // 1. Neutral surface ramp from polarity.
-        let (
-            bg,
-            card,
-            border,
-            fg,
-            muted_fg,
-            row_hover,
-            pill_active_bg,
-            pill_active_border,
-            punch,
-            drawer_scrim,
-            lightbox_scrim,
-        ) = match self.mode {
-            ThemeMode::Dark => (
-                Rgb::new(0x0d, 0x0d, 0x0d),
-                Rgb::new(0x17, 0x17, 0x17),
-                Rgb::new(0x29, 0x29, 0x29),
-                Rgb::new(0xf6, 0xf7, 0xf9),
-                Rgb::new(0x67, 0x71, 0x7e),
-                Rgb::new(0x1b, 0x1b, 0x1b),
-                Rgb::new(0x23, 0x26, 0x2b),
-                Rgb::new(0x49, 0x52, 0x60),
-                Rgb::new(0xe8, 0x00, 0x3a),
-                Color::srgb_u8(0x0d, 0x0d, 0x0d).alpha(0.68),
-                Color::srgb_u8(0x0d, 0x0d, 0x0d).alpha(0.86),
-            ),
-            ThemeMode::Light => (
-                Rgb::new(0xf2, 0xf3, 0xf6),
-                Rgb::new(0xff, 0xff, 0xff),
-                Rgb::new(0xdc, 0xdf, 0xe6),
-                Rgb::new(0x11, 0x13, 0x18),
-                Rgb::new(0x5c, 0x65, 0x72),
-                Rgb::new(0xf4, 0xf5, 0xf8),
-                Rgb::new(0xe6, 0xeb, 0xf1),
-                Rgb::new(0x9a, 0xa5, 0xb4),
-                Rgb::new(0xd6, 0x00, 0x36),
-                Color::srgb_u8(0x0b, 0x0d, 0x12).alpha(0.42),
-                Color::srgb_u8(0x0b, 0x0d, 0x12).alpha(0.76),
-            ),
-        };
-
-        // 2. Primary-derived tokens (buttons, wordmark, active streak, heatmap ramp).
-        let primary_rgb = self.primary;
-        let primary_fg = contrasting_foreground(primary_rgb);
-        let primary_hover = primary_rgb.blend(Rgb::new(0x00, 0x00, 0x00), 0.10);
-        let neon_rgb = primary_rgb;
-        let neon_fg = contrasting_foreground(neon_rgb);
-        let neon_text = derive_surface_accent(primary_rgb, card, is_light, 4.8);
-        let streak_active_bg = card.blend(primary_rgb, if is_light { 0.08 } else { 0.07 });
-        let heatmap_levels = derive_heatmap_levels(primary_rgb, neon_text, bg, card, is_light);
-
-        // 3. Secondary-derived tokens (links, card stripes, focus rings, outline/ghost hover).
-        let sky_rgb = derive_surface_accent(self.secondary, card, is_light, 4.6);
-        let sky_fg = contrasting_foreground(sky_rgb);
-        let accent_rgb = derive_hover_accent(sky_rgb, card, fg, is_light);
-
-        // 4. Cover photo overlay tokens (editorial dark bottom vignette in both modes).
-        let photo_scrim_rgb = Rgb::new(0x0d, 0x0d, 0x0d);
-        let photo_sky_rgb = derive_surface_accent(self.secondary, photo_scrim_rgb, false, 4.6);
+        let primary_fg = contrasting_foreground(self.primary);
+        let primary_text = derive_surface_accent(self.primary, card, is_light, 4.8);
+        let secondary = derive_surface_accent(self.secondary, card, is_light, 4.6);
+        let button_hover = derive_hover_accent(secondary, card, fg, is_light);
 
         Palette {
-            is_light,
+            spec: self,
             background: bg.to_color(),
             card: card.to_color(),
             border: border.to_color(),
             foreground: fg.to_color(),
             muted_foreground: muted_fg.to_color(),
-            primary: primary_rgb.to_color(),
-            primary_foreground: primary_fg.to_color(),
-            primary_hover: primary_hover.to_color(),
-            sky: sky_rgb.to_color(),
-            sky_foreground: sky_fg.to_color(),
-            neon: neon_rgb.to_color(),
-            neon_text: neon_text.to_color(),
-            neon_foreground: neon_fg.to_color(),
-            punch: punch.to_color(),
-            danger_foreground: contrasting_foreground(punch).to_color(),
             row_hover: row_hover.to_color(),
-            accent: accent_rgb.to_color(),
-            streak_active_bg: streak_active_bg.to_color(),
-            heatmap_levels,
-            pill_active_bg: pill_active_bg.to_color(),
-            pill_active_border: pill_active_border.to_color(),
-            drawer_scrim,
-            lightbox_scrim,
-            photo_scrim: photo_scrim_rgb.to_color(),
-            photo_foreground: Color::srgb_u8(0xf6, 0xf7, 0xf9),
-            photo_border: Color::srgb_u8(0xff, 0xff, 0xff).alpha(0.22),
-            photo_pill_bg: photo_scrim_rgb.to_color().alpha(0.76),
-            photo_pill_hover_bg: photo_scrim_rgb.to_color().alpha(0.92),
-            photo_sky: photo_sky_rgb.to_color(),
+            primary: self.primary.to_color(),
+            primary_foreground: primary_fg.to_color(),
+            primary_text: primary_text.to_color(),
+            secondary: secondary.to_color(),
+            button_hover: button_hover.to_color(),
+            danger: danger.to_color(),
         }
     }
 }
 
+/// Core neutral & error RGB tokens determined solely by surface polarity.
+const fn neutral_tokens(mode: ThemeMode) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) {
+    match mode {
+        ThemeMode::Dark => (
+            Rgb::new(0x0d, 0x0d, 0x0d), // background
+            Rgb::new(0x17, 0x17, 0x17), // card
+            Rgb::new(0x29, 0x29, 0x29), // border
+            Rgb::new(0xf6, 0xf7, 0xf9), // foreground
+            Rgb::new(0x67, 0x71, 0x7e), // muted_foreground
+            Rgb::new(0x1b, 0x1b, 0x1b), // row_hover
+            Rgb::new(0xe8, 0x00, 0x3a), // danger
+        ),
+        ThemeMode::Light => (
+            Rgb::new(0xf2, 0xf3, 0xf6), // background
+            Rgb::new(0xff, 0xff, 0xff), // card
+            Rgb::new(0xdc, 0xdf, 0xe6), // border
+            Rgb::new(0x11, 0x13, 0x18), // foreground
+            Rgb::new(0x5c, 0x65, 0x72), // muted_foreground
+            Rgb::new(0xf4, 0xf5, 0xf8), // row_hover
+            Rgb::new(0xd6, 0x00, 0x36), // danger
+        ),
+    }
+}
+
+/// Core semantic color tokens consumed across `src/ui/`.
+///
+/// Single-purpose derived tones (`primary_hover`, `streak_active_bg`, `heatmap_levels`,
+/// `backdrop_scrim`, `photo_secondary`) are computed via methods from [`Palette::spec`]
+/// rather than stored as extra struct fields.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    /// Minimal `(mode, primary, secondary)` seed this palette was derived from.
+    pub spec: ThemeSpec,
+    /// Window canvas and input fills.
+    pub background: Color,
+    /// Elevated cards, top nav bar, slide-over drawers, and menus.
+    pub card: Color,
+    /// 1px hairlines and control outlines.
+    pub border: Color,
+    /// Primary text and headings.
+    pub foreground: Color,
+    /// Captions, section headers, and muted cells.
+    pub muted_foreground: Color,
+    /// Subtle hover fill for table rows and list items.
+    pub row_hover: Color,
+    /// Primary brand fill (primary CTA buttons, 3px streak bar, `COVER` badge).
+    pub primary: Color,
+    /// Contrasting label color rendered on `primary` fills.
+    pub primary_foreground: Color,
+    /// Card-legible brand text color (wordmark, active streak readout, warning badges).
+    pub primary_text: Color,
+    /// Secondary structural accent (links, card top accent stripes, focus rings, active borders).
+    pub secondary: Color,
+    /// Hover fill for `Outline` and `Ghost` buttons (contrast-safe with `foreground`).
+    pub button_hover: Color,
+    /// Destructive actions and error messages (paired with crisp white on solid danger buttons).
+    pub danger: Color,
+}
+
+impl Palette {
+    pub fn is_light(&self) -> bool {
+        self.spec.mode == ThemeMode::Light
+    }
+
+    /// Hover fill for primary buttons.
+    pub fn primary_hover(&self) -> Color {
+        self.spec.primary.blend(Rgb::new(0x00, 0x00, 0x00), 0.10).to_color()
+    }
+
+    /// Contrasting icon/checkmark color rendered on solid `secondary` fills.
+    pub fn secondary_foreground(&self) -> Color {
+        let (_, card, ..) = neutral_tokens(self.spec.mode);
+        let secondary = derive_surface_accent(self.spec.secondary, card, self.is_light(), 4.6);
+        contrasting_foreground(secondary).to_color()
+    }
+
+    /// Tinted card surface for the Dashboard's active daily streak KPI card.
+    pub fn streak_active_bg(&self) -> Color {
+        let (_, card, ..) = neutral_tokens(self.spec.mode);
+        card.blend(self.spec.primary, if self.is_light() { 0.08 } else { 0.07 })
+            .to_color()
+    }
+
+    /// 5-level GitHub-style Flight Activity heatmap ramp (`0` = empty, `1..=4` = quartiles).
+    pub fn heatmap_levels(&self) -> [Color; 5] {
+        let (bg, card, ..) = neutral_tokens(self.spec.mode);
+        let is_light = self.is_light();
+        let primary_text = derive_surface_accent(self.spec.primary, card, is_light, 4.8);
+        if is_light {
+            [
+                Rgb::new(0xe7, 0xeb, 0xef).to_color(),
+                card.blend(self.spec.primary, 0.28).to_color(),
+                card.blend(self.spec.primary, 0.58).to_color(),
+                self.spec.primary.blend(primary_text, 0.45).to_color(),
+                primary_text.to_color(),
+            ]
+        } else {
+            [
+                Rgb::new(0x20, 0x22, 0x26).to_color(),
+                bg.blend(self.spec.primary, 0.24).to_color(),
+                bg.blend(self.spec.primary, 0.46).to_color(),
+                bg.blend(self.spec.primary, 0.72).to_color(),
+                self.spec.primary.to_color(),
+            ]
+        }
+    }
+
+    /// Full-viewport backdrop scrim for drawers (`strong = false`) or lightbox (`strong = true`).
+    pub fn backdrop_scrim(&self, strong: bool) -> Color {
+        let alpha = match (self.is_light(), strong) {
+            (false, false) => 0.68,
+            (false, true) => 0.86,
+            (true, false) => 0.42,
+            (true, true) => 0.76,
+        };
+        Color::srgb_u8(0x0b, 0x0d, 0x12).alpha(alpha)
+    }
+
+    /// High-contrast secondary link color inside dark translucent pills over cover photos.
+    pub fn photo_secondary(&self) -> Color {
+        derive_surface_accent(self.spec.secondary, Rgb::new(0x0d, 0x0d, 0x0d), false, 4.6)
+            .to_color()
+    }
+}
+
 /// Pick crisp carbon ink or pure white for maximum legibility on `fill`.
-/// Uses white when `fill` is dark or saturated mid-dark (like Goosky orange `#eb5205`),
-/// and carbon ink when `fill` is bright (like Logo 700 neon `#c4fa00` or white `#ffffff`).
 fn contrasting_foreground(fill: Rgb) -> Rgb {
     let dark = Rgb::new(0x10, 0x11, 0x14);
     let light = Rgb::new(0xff, 0xff, 0xff);
@@ -271,18 +316,15 @@ fn contrasting_foreground(fill: Rgb) -> Rgb {
     }
 }
 
-/// Derive a card-legible accent color from `seed` against `surface`, preserving
-/// hue & saturation while adjusting HSL lightness only as far as needed to meet
-/// `min_ratio`. Achromatic colors that match the surface polarity (e.g. `#ffffff`
-/// on a white light card) invert cleanly to crisp opposite-polarity ink.
+/// Adjust `seed` lightness only as far as needed to meet `min_ratio` against `surface`,
+/// preserving hue & saturation. Achromatic colors matching the surface polarity (e.g. white
+/// on a white card) invert cleanly to opposite-polarity ink.
 fn derive_surface_accent(seed: Rgb, surface: Rgb, is_light: bool, min_ratio: f64) -> Rgb {
     if seed.contrast_ratio(surface) >= min_ratio {
         return seed;
     }
     let (h, s, l) = seed.to_hsl();
 
-    // Achromatic white on white (or black on black): flip to crisp opposite neutral ink
-    // rather than stopping at washed-out mid-gray.
     if s < 0.08 {
         return if is_light {
             Rgb::new(0x22, 0x26, 0x2e)
@@ -291,7 +333,6 @@ fn derive_surface_accent(seed: Rgb, surface: Rgb, is_light: bool, min_ratio: f64
         };
     }
 
-    // Binary search HSL lightness downward (for light surfaces) or upward (for dark surfaces).
     let (mut lo, mut hi) = if is_light { (0.04, l) } else { (l, 0.96) };
     let mut best = if is_light {
         Rgb::from_hsl(h, s, lo)
@@ -318,7 +359,7 @@ fn derive_surface_accent(seed: Rgb, surface: Rgb, is_light: bool, min_ratio: f64
 }
 
 /// Derive a hover fill for `Outline` and `Ghost` buttons that hints at `secondary`
-/// while guaranteeing `foreground` text remains highly legible on hover.
+/// while guaranteeing `foreground` text remains legible on hover.
 fn derive_hover_accent(secondary: Rgb, card: Rgb, fg: Rgb, is_light: bool) -> Rgb {
     if is_light {
         let candidate = card.blend(secondary, 0.10);
@@ -339,44 +380,6 @@ fn derive_hover_accent(secondary: Rgb, card: Rgb, fg: Rgb, is_light: bool) -> Rg
     }
 }
 
-/// Derive the 5-level GitHub-style Flight Activity heatmap ramp (`0` = empty, `1..=4` = quartiles)
-/// purely from `primary`, its card-legible shade `primary_text`, and surface polarity.
-fn derive_heatmap_levels(
-    primary: Rgb,
-    primary_text: Rgb,
-    bg: Rgb,
-    card: Rgb,
-    is_light: bool,
-) -> [Color; 5] {
-    if is_light {
-        let empty = Rgb::new(0xe7, 0xeb, 0xef);
-        let l1 = card.blend(primary, 0.28);
-        let l2 = card.blend(primary, 0.58);
-        let l3 = primary.blend(primary_text, 0.45);
-        let l4 = primary_text;
-        [
-            empty.to_color(),
-            l1.to_color(),
-            l2.to_color(),
-            l3.to_color(),
-            l4.to_color(),
-        ]
-    } else {
-        let empty = Rgb::new(0x20, 0x22, 0x26);
-        let l1 = bg.blend(primary, 0.24);
-        let l2 = bg.blend(primary, 0.46);
-        let l3 = bg.blend(primary, 0.72);
-        let l4 = primary;
-        [
-            empty.to_color(),
-            l1.to_color(),
-            l2.to_color(),
-            l3.to_color(),
-            l4.to_color(),
-        ]
-    }
-}
-
 /// Metadata + minimal [`ThemeSpec`] for a built-in theme shown in Settings → Appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePreset {
@@ -393,7 +396,6 @@ impl ThemePreset {
     }
 }
 
-/// Shared 2-color seeds for the built-in helicopter liveries.
 const LOGO_700_PRIMARY: Rgb = Rgb::new(0xc4, 0xfa, 0x00);
 const LOGO_700_SECONDARY: Rgb = Rgb::new(0x29, 0xa8, 0xe0);
 
@@ -431,72 +433,6 @@ pub const BUILTIN_THEMES: [ThemePreset; 4] = [
         spec: ThemeSpec::new(ThemeMode::Light, GOOSKY_PRIMARY, GOOSKY_SECONDARY),
     },
 ];
-
-/// Semantic color tokens consumed by every screen and primitive in `src/ui/`.
-#[derive(Clone, Copy, Debug)]
-pub struct Palette {
-    /// True for light-mode themes (used by data visualizations like telemetry traces).
-    pub is_light: bool,
-    /// `--background` — window canvas & input fills.
-    pub background: Color,
-    /// `--card` — elevated cards, top nav bar, slide-over drawers, menus.
-    pub card: Color,
-    /// `--border` / `--input` — 1px hairlines and control borders.
-    pub border: Color,
-    /// `--foreground` — primary text and headings.
-    pub foreground: Color,
-    /// `--muted-foreground` — captions, section headers, secondary cells.
-    pub muted_foreground: Color,
-    /// `--primary` — primary action button fill.
-    pub primary: Color,
-    /// `--primary-foreground` — label color on `primary` fills.
-    pub primary_foreground: Color,
-    /// `hover:bg-primary/90` — primary button hover fill.
-    pub primary_hover: Color,
-    /// `--secondary` / `.text-brand-sky` — links, focus rings, card top accent stripes.
-    pub sky: Color,
-    /// Contrasting icon/checkmark color on solid `sky` fills (e.g. checked checkboxes).
-    pub sky_foreground: Color,
-    /// Brand highlight fill (3px streak bar, `COVER` badge fill, heatmap peak).
-    pub neon: Color,
-    /// High-contrast brand text color on `card` / `background` (wordmark, streak readout,
-    /// warning badge labels, tooltip counts). Automatically adjusted for WCAG contrast.
-    pub neon_text: Color,
-    /// Contrasting label color on solid `neon` fills (e.g. photo thumbnail `COVER` badge).
-    pub neon_foreground: Color,
-    /// `.text-brand-punch` — destructive actions and error messages.
-    pub punch: Color,
-    /// Contrasting label color on solid `punch` fills (`Variant::Danger` buttons).
-    pub danger_foreground: Color,
-    /// Subtle row hover fill in tables and dropdown menus.
-    pub row_hover: Color,
-    /// Hover fill for `Outline` and `Ghost` buttons (contrast-safe with `foreground`).
-    pub accent: Color,
-    /// Tinted card surface for the Dashboard's active daily streak KPI card.
-    pub streak_active_bg: Color,
-    /// 5-level GitHub-style Flight Activity heatmap ramp (`0` = empty, `1..=4` = quartiles).
-    pub heatmap_levels: [Color; 5],
-    /// Selected year pill fill in the Flight Activity header.
-    pub pill_active_bg: Color,
-    /// Selected year pill border in the Flight Activity header.
-    pub pill_active_border: Color,
-    /// Full-viewport backdrop scrim behind slide-over Settings drawers.
-    pub drawer_scrim: Color,
-    /// Full-viewport backdrop scrim behind the photo lightbox modal.
-    pub lightbox_scrim: Color,
-    /// Base color for the bottom gradient vignette over model/flight cover photos.
-    pub photo_scrim: Color,
-    /// Primary text color rendered over a cover photo's bottom vignette.
-    pub photo_foreground: Color,
-    /// Subtle border color for pills and non-cover thumbnails overlaid on a cover photo.
-    pub photo_border: Color,
-    /// Translucent background fill for pills overlaid on a cover photo.
-    pub photo_pill_bg: Color,
-    /// Hover background fill for clickable pills overlaid on a cover photo.
-    pub photo_pill_hover_bg: Color,
-    /// High-contrast link color rendered inside dark translucent pills over a cover photo.
-    pub photo_sky: Color,
-}
 
 /// Canonicalize a persisted theme ID (handling legacy aliases and unknown IDs).
 pub fn normalize_theme_id(id: &str) -> &'static str {
@@ -577,7 +513,6 @@ mod tests {
     use super::*;
 
     fn relative_luminance(c: Color) -> f64 {
-        // `rune::Color::srgb_u8` stores linear RGBA floats (`c.r`, `c.g`, `c.b`).
         0.2126 * (c.r as f64) + 0.7152 * (c.g as f64) + 0.0722 * (c.b as f64)
     }
 
@@ -620,59 +555,24 @@ mod tests {
 
     #[test]
     fn builtin_themes_derive_legible_palettes_and_monotonic_heatmaps() {
+        let white = Color::srgb_u8(0xff, 0xff, 0xff);
+        let dark_photo = Color::srgb_u8(0x0d, 0x0d, 0x0d);
         for preset in BUILTIN_THEMES {
             let p = palette_for_id(preset.id);
-            assert_eq!(p.is_light, preset.is_light(), "is_light mismatch for {}", preset.id);
+            assert_eq!(p.is_light(), preset.is_light(), "is_light mismatch for {}", preset.id);
+            assert!(contrast_ratio(p.foreground, p.card) >= 10.0);
+            assert!(contrast_ratio(p.primary_text, p.card) >= 4.5);
+            assert!(contrast_ratio(p.secondary, p.card) >= 4.5);
+            assert!(contrast_ratio(white, p.danger) >= 4.0);
+            assert!(contrast_ratio(p.foreground, p.button_hover) >= 5.5);
+            assert!(contrast_ratio(p.primary_foreground, p.primary) >= 3.5);
+            assert!(contrast_ratio(p.secondary_foreground(), p.secondary) >= 3.5);
+            assert!(contrast_ratio(p.photo_secondary(), dark_photo) >= 4.5);
 
-            assert!(
-                contrast_ratio(p.foreground, p.card) >= 10.0,
-                "foreground/card contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.neon_text, p.card) >= 4.5,
-                "neon_text/card contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.sky, p.card) >= 4.5,
-                "sky/card contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.danger_foreground, p.punch) >= 4.0,
-                "danger_foreground/punch contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.foreground, p.accent) >= 5.5,
-                "foreground/accent hover contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.primary_foreground, p.primary) >= 3.5,
-                "primary_foreground/primary contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.sky_foreground, p.sky) >= 3.5,
-                "sky_foreground/sky contrast too low for {}",
-                preset.id
-            );
-            assert!(
-                contrast_ratio(p.photo_sky, p.photo_scrim) >= 4.5,
-                "photo_sky/photo_scrim contrast too low for {}",
-                preset.id
-            );
-
-            // Heatmap intensity ramp must progress distinctly from empty cell to peak.
-            let empty_lum = relative_luminance(p.heatmap_levels[0]);
-            let peak_lum = relative_luminance(p.heatmap_levels[4]);
-            assert!(
-                (peak_lum - empty_lum).abs() > 0.12,
-                "heatmap empty vs peak contrast too subtle for {}",
-                preset.id
-            );
+            let levels = p.heatmap_levels();
+            let empty_lum = relative_luminance(levels[0]);
+            let peak_lum = relative_luminance(levels[4]);
+            assert!((peak_lum - empty_lum).abs() > 0.12);
         }
     }
 
@@ -684,20 +584,11 @@ mod tests {
             ThemeSpec::new(ThemeMode::Light, Rgb::new(0xff, 0xff, 0xff), Rgb::new(0xff, 0xff, 0xff)),
             ThemeSpec::new(ThemeMode::Dark, Rgb::new(0x00, 0xd4, 0xaa), Rgb::new(0xff, 0x40, 0x81)),
         ];
-        for (i, spec) in specs.into_iter().enumerate() {
+        for spec in specs {
             let p = spec.to_palette();
-            assert!(
-                contrast_ratio(p.neon_text, p.card) >= 4.5,
-                "spec {i} neon_text unreadable"
-            );
-            assert!(
-                contrast_ratio(p.sky, p.card) >= 4.5,
-                "spec {i} sky unreadable"
-            );
-            assert!(
-                contrast_ratio(p.foreground, p.accent) >= 5.5,
-                "spec {i} outline hover unreadable"
-            );
+            assert!(contrast_ratio(p.primary_text, p.card) >= 4.5);
+            assert!(contrast_ratio(p.secondary, p.card) >= 4.5);
+            assert!(contrast_ratio(p.foreground, p.button_hover) >= 5.5);
         }
     }
 }

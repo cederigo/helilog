@@ -24,17 +24,22 @@ use crate::ui::theme;
 pub const DATA_DIR_ENV: &str = "HELILOG_DATA_DIR";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Config {
     /// Resolved runtime directory holding `config.toml`, the default db, and `imports/`.
     #[serde(skip)]
     pub data_dir: PathBuf,
     /// Local SQLite database the desktop reads and owns (schema migrations run at
     /// startup). Defaults to `<data_dir>/helilog.db`.
+    #[serde(default)]
     pub db_path: PathBuf,
     /// Active UI theme identifier (see [`crate::ui::theme::BUILTIN_THEMES`]).
     /// Defaults to `"logo-700-dark"`.
+    #[serde(default = "default_theme")]
     pub theme: String,
+}
+
+fn default_theme() -> String {
+    theme::DEFAULT_THEME_ID.to_owned()
 }
 
 impl Default for Config {
@@ -181,6 +186,13 @@ mod tests {
         let reloaded = Config::load_from(dir.clone());
         assert_eq!(reloaded.theme, theme::THEME_GOOSKY_LIGHT_ID);
         assert_eq!(reloaded.db_path, dir.join("helilog.db"));
+
+        // Partial config.toml with only `theme` must still derive `db_path` from `data_dir`,
+        // never falling back to the real OS config directory.
+        fs::write(dir.join("config.toml"), "theme = \"goosky-dark\"\n").expect("write partial");
+        let partial = Config::load_from(dir.clone());
+        assert_eq!(partial.theme, theme::THEME_GOOSKY_DARK_ID);
+        assert_eq!(partial.db_path, dir.join("helilog.db"));
 
         let _ = fs::remove_dir_all(&dir);
     }

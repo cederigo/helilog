@@ -204,7 +204,7 @@ pub fn activity_heatmap_card(
     let click_grid = Arc::clone(&grid);
     let hover_date = ui.hover_date;
     let selected_date = ui.selected_date;
-    let heatmap_levels = p.heatmap_levels;
+    let heatmap_levels = p.heatmap_levels();
     let ring_color = p.foreground;
     let hover_ring_color = p.foreground.alpha(0.75);
 
@@ -328,13 +328,15 @@ fn year_pills(p: &Palette, available_years: &[i32], active_year: i32, offset: us
 
     for &year in &years_slice {
         let is_active = year == active_year;
+        let active_bg = if p.is_light() { p.border.alpha(0.55) } else { p.border };
+        let active_border = p.muted_foreground.alpha(0.65);
         let mut pill = row()
             .key(format!("activity-year-{year}"))
             .px(10.0)
             .py(4.0)
             .radius(theme::RADIUS_CONTROL)
-            .fill(if is_active { p.pill_active_bg } else { p.background })
-            .border(1.0, if is_active { p.pill_active_border } else { p.border })
+            .fill(if is_active { active_bg } else { p.background })
+            .border(1.0, if is_active { active_border } else { p.border })
             .cursor(Cursor::Pointer)
             .child(
                 text(year.to_string())
@@ -391,7 +393,7 @@ fn legend(p: &Palette) -> El {
         .center_y()
         .gap(4.0)
         .child(text("Less").font(CAPTION).color(p.muted_foreground));
-    for (idx, &color) in p.heatmap_levels.iter().enumerate() {
+    for (idx, &color) in p.heatmap_levels().iter().enumerate() {
         row_el = row_el.child(
             el().key(format!("legend-lvl-{idx}"))
                 .size(11.0, 11.0)
@@ -454,7 +456,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
                 .child(
                     text(format!("{} {flights_word}", day.flight_count))
                         .font(TOOLTIP_TITLE)
-                        .color(p.neon_text),
+                        .color(p.primary_text),
                 )
                 .child(
                     text(format!("· {}", format::total_duration(day.total_duration)))

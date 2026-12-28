@@ -175,8 +175,8 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
             ),
             BannerActionStyle::Danger => (
                 Color::TRANSPARENT,
-                p.punch.alpha(0.45),
-                Some(p.punch.alpha(0.3)),
+                p.danger.alpha(0.45),
+                Some(p.danger.alpha(0.3)),
             ),
         };
         let mut btn = row()
@@ -194,15 +194,15 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
     }
 
     let (fill, fg, hover, border) = match item.style {
-        BannerActionStyle::Primary => (p.primary, p.primary_foreground, p.primary_hover, None),
+        BannerActionStyle::Primary => (p.primary, p.primary_foreground, p.primary_hover(), None),
         BannerActionStyle::Secondary => {
-            (p.background, p.foreground, p.accent, Some(p.border))
+            (p.background, p.foreground, p.button_hover, Some(p.border))
         }
         BannerActionStyle::Danger => (
             Color::TRANSPARENT,
-            p.punch,
-            p.punch.alpha(0.15),
-            Some(p.punch.alpha(0.5)),
+            p.danger,
+            p.danger.alpha(0.15),
+            Some(p.danger.alpha(0.5)),
         ),
     };
 
@@ -226,10 +226,10 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
 
 fn tone_colors(p: &Palette, tone: BannerTone) -> (Color, Color) {
     match tone {
-        BannerTone::Progress => (p.sky, p.sky.alpha(0.08)),
-        BannerTone::Action => (p.neon_text, p.neon.alpha(0.08)),
-        BannerTone::Success => (p.neon_text, p.neon.alpha(0.07)),
-        BannerTone::Warning => (p.neon_text, p.neon.alpha(0.09)),
-        BannerTone::Error => (p.punch, p.punch.alpha(0.10)),
+        BannerTone::Progress => (p.secondary, p.secondary.alpha(0.08)),
+        BannerTone::Action => (p.primary_text, p.primary.alpha(0.08)),
+        BannerTone::Success => (p.primary_text, p.primary.alpha(0.07)),
+        BannerTone::Warning => (p.primary_text, p.primary.alpha(0.09)),
+        BannerTone::Error => (p.danger, p.danger.alpha(0.10)),
     }
 }
