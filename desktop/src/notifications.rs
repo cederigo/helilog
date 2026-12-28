@@ -219,13 +219,21 @@ impl NotificationStore {
 pub struct ProjectionInput<'a> {
     pub active_imports: &'a BTreeMap<i64, ActiveImport>,
     pub edgetx_copying: bool,
-    pub detected_devices: &'a [&'a DetectedEdgeTxDevice],
+    pub detected_devices: &'a [DetectedDevicePrompt<'a>],
     pub store: &'a NotificationStore,
     /// True when the user is currently viewing the Import history table, which
     /// already renders live progress rows.
     pub on_import_chooser: bool,
-    /// True when a fast import form action (phase-1 copy/start) is busy.
+    /// True when a fast import form action (phase-1 start) is busy.
     pub import_start_busy: bool,
+}
+
+/// One mounted EdgeTX device paired with its pre-flight scan counts.
+pub struct DetectedDevicePrompt<'a> {
+    pub device: &'a DetectedEdgeTxDevice,
+    pub new_count: usize,
+    pub already_imported_count: usize,
+    pub ignored_count: usize,
 }
 
 /// Project all live and discrete notification sources into a prioritized,
@@ -249,9 +257,20 @@ pub fn project_banners(input: ProjectionInput<'_>) -> Vec<NotificationBanner> {
         banners.push(discrete_to_banner(item));
     }
 
-    // 2. Actionable EdgeTX USB device prompts.
-    for device in input.detected_devices {
-        banners.push(device_to_banner(device, input.import_start_busy));
+    // 2. Actionable EdgeTX USB device prompts (new flights first, up-to-date notices after).
+    for prompt in input
+        .detected_devices
+        .iter()
+        .filter(|prompt| prompt.new_count > 0)
+    {
+        banners.push(device_to_banner(prompt, input.import_start_busy));
+    }
+    for prompt in input
+        .detected_devices
+        .iter()
+        .filter(|prompt| prompt.new_count == 0)
+    {
+        banners.push(device_to_banner(prompt, input.import_start_busy));
     }
 
     // 3. Running imports (suppressed on Import chooser where the history table is the progress UI).
@@ -288,22 +307,76 @@ fn discrete_to_banner(item: &DiscreteNotification) -> NotificationBanner {
     }
 }
 
-fn device_to_banner(device: &DetectedEdgeTxDevice, import_start_busy: bool) -> NotificationBanner {
-    let count = device.log_files.len();
+fn device_to_banner(prompt: &DetectedDevicePrompt<'_>, import_start_busy: bool) -> NotificationBanner {
+    let device = prompt.device;
     let logs_folder = device
         .logs_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "LOGS".to_owned());
 
+    if prompt.new_count == 0 {
+        let device_note = if device.label.eq_ignore_ascii_case("EdgeTX SD") {
+            String::new()
+        } else {
+            format!(" on {}", device.label)
+        };
+        let detail = match (prompt.already_imported_count, prompt.ignored_count) {
+            (imported, 0) if imported > 0 => format!(
+                "All {imported} log file{} in /{logs_folder}{device_note} already imported.",
+                if imported == 1 { "" } else { "s" }
+            ),
+            (imported, ignored) if imported > 0 && ignored > 0 => format!(
+                "{imported} already imported, {ignored} ignored in /{logs_folder}{device_note}."
+            ),
+            (0, ignored) if ignored > 0 => format!(
+                "All {ignored} log file{} in /{logs_folder}{device_note} belong to ignored models.",
+                if ignored == 1 { "" } else { "s" }
+            ),
+            _ => format!("No new log files found in /{logs_folder}{device_note}."),
+        };
+
+        return NotificationBanner {
+            key: format!("banner-device-{}", device.id),
+            tone: BannerTone::Success,
+            badge: "EDGETX",
+            title: "Up to date, no new flights".to_owned(),
+            detail: Some(detail),
+            progress: None,
+            actions: vec![BannerAction::new(
+                "Review files",
+                BannerActionStyle::Secondary,
+                NotificationAction::ReviewDeviceFiles {
+                    device_id: device.id.clone(),
+                },
+            )],
+            dismiss_action: Some(NotificationAction::DismissDevice {
+                device_id: device.id.clone(),
+            }),
+        };
+    }
+
     let title = if device.label.eq_ignore_ascii_case("EdgeTX SD") {
         "EdgeTX storage connected".to_owned()
     } else {
         format!("EdgeTX storage connected ({})", device.label)
     };
+    let mut skipped_parts = Vec::new();
+    if prompt.already_imported_count > 0 {
+        skipped_parts.push(format!("{} already imported", prompt.already_imported_count));
+    }
+    if prompt.ignored_count > 0 {
+        skipped_parts.push(format!("{} ignored", prompt.ignored_count));
+    }
+    let skipped_note = if skipped_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", skipped_parts.join(", "))
+    };
     let detail = format!(
-        "{count} log file{} found in /{logs_folder} — import flights now?",
-        if count == 1 { "" } else { "s" }
+        "{} new log file{} found in /{logs_folder}{skipped_note} — import flights now?",
+        prompt.new_count,
+        if prompt.new_count == 1 { "" } else { "s" }
     );
 
     NotificationBanner {
@@ -347,7 +420,7 @@ fn running_imports_banner(
                 tone: BannerTone::Progress,
                 badge: "IMPORTING",
                 title: "EdgeTX import starting".to_owned(),
-                detail: Some("Copying log files…".to_owned()),
+                detail: Some("Starting import…".to_owned()),
                 progress: None,
                 actions: vec![BannerAction::new(
                     "View",
@@ -528,13 +601,19 @@ mod tests {
         );
 
         let dev = fake_device("dev-1", "TX16S", 4);
+        let prompt = DetectedDevicePrompt {
+            device: &dev,
+            new_count: 4,
+            already_imported_count: 0,
+            ignored_count: 0,
+        };
         let mut active = BTreeMap::new();
         active.insert(3, ActiveImport::new(3, service::FORMAT_EDGETX));
 
         let banners = project_banners(ProjectionInput {
             active_imports: &active,
             edgetx_copying: false,
-            detected_devices: &[&dev],
+            detected_devices: &[prompt],
             store: &store,
             on_import_chooser: false,
             import_start_busy: false,
@@ -544,6 +623,61 @@ mod tests {
         assert_eq!(banners[0].tone, BannerTone::Error);
         assert_eq!(banners[1].tone, BannerTone::Action);
         assert_eq!(banners[2].tone, BannerTone::Progress);
+    }
+
+    #[test]
+    fn device_banner_shows_new_vs_already_imported_and_up_to_date_notice() {
+        let dev = fake_device("dev-1", "TX16S", 10);
+        let store = NotificationStore::default();
+        let active = BTreeMap::new();
+
+        // Partial new files: shows both new and already-imported counts.
+        let partial = DetectedDevicePrompt {
+            device: &dev,
+            new_count: 3,
+            already_imported_count: 7,
+            ignored_count: 0,
+        };
+        let banners = project_banners(ProjectionInput {
+            active_imports: &active,
+            edgetx_copying: false,
+            detected_devices: &[partial],
+            store: &store,
+            on_import_chooser: false,
+            import_start_busy: false,
+        });
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].tone, BannerTone::Action);
+        assert!(banners[0].detail.as_deref().unwrap().contains("3 new log files"));
+        assert!(banners[0].detail.as_deref().unwrap().contains("7 already imported"));
+        assert_eq!(banners[0].actions.len(), 2);
+
+        // Zero new files: shows "Up to date, no new flights" notice with Review files only.
+        let up_to_date = DetectedDevicePrompt {
+            device: &dev,
+            new_count: 0,
+            already_imported_count: 10,
+            ignored_count: 0,
+        };
+        let banners = project_banners(ProjectionInput {
+            active_imports: &active,
+            edgetx_copying: false,
+            detected_devices: &[up_to_date],
+            store: &store,
+            on_import_chooser: false,
+            import_start_busy: false,
+        });
+        assert_eq!(banners.len(), 1);
+        assert_eq!(banners[0].tone, BannerTone::Success);
+        assert_eq!(banners[0].title, "Up to date, no new flights");
+        assert!(banners[0]
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("All 10 log files in /LOGS on TX16S already imported."));
+        assert_eq!(banners[0].actions.len(), 1);
+        assert_eq!(banners[0].actions[0].label, "Review files");
+        assert!(banners[0].dismiss_action.is_some());
     }
 
     #[test]

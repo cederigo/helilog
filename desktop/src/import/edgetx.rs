@@ -25,13 +25,14 @@
 //!      no telemetry points, no aggregate metrics.
 //!   3. Otherwise the file is skipped (brief link tests, short bench sessions).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
+use diesel::sqlite::SqliteConnection;
 
-use super::fingerprint::edgetx_fingerprint;
+use super::fingerprint::{edgetx_file_fingerprint, edgetx_fingerprint};
 use super::metrics::{
     ContinuationNext, ContinuationPrev, count_spin_seconds, is_continuation_flight,
     summarize_telemetry,
@@ -39,6 +40,7 @@ use super::metrics::{
 use super::progress::ProgressReporter;
 use super::types::{ParsedFlight, ParsedImport, ParsedModel, ParsedTelemetryPoint, local_naive_to_utc};
 use super::ImportError;
+use crate::db::{self, DbError};
 
 // Minimum spinning time for an ESC-telemetry flight (seconds).
 const MIN_FLIGHT_SECONDS: i64 = 5;
@@ -353,9 +355,113 @@ fn list_csv_files(dir: &Path) -> Result<Vec<String>, ImportError> {
     Ok(names)
 }
 
+/// Parse raw EdgeTX CSV bytes into a flight, attaching both the content SHA-256
+/// fingerprint (`edgetx:sha256:...`) and file-metadata fingerprint
+/// (`edgetx:file:<filename>:<byte_size>`).
+pub fn parse_edgetx_bytes(filename: &str, raw_bytes: &[u8]) -> Option<ParsedFlight> {
+    let sha_fp = edgetx_fingerprint(raw_bytes);
+    let file_fp = edgetx_file_fingerprint(filename, raw_bytes.len() as u64);
+    let content = String::from_utf8_lossy(raw_bytes);
+    let mut flight = parse_edgetx_file(filename, &content)?;
+    flight.fingerprints = vec![sha_fp, file_fp];
+    Some(flight)
+}
+
+/// Result of a metadata-only pre-flight scan of candidate EdgeTX CSV paths
+/// (reads directory entries / `stat` sizes only — zero file bytes read over USB).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EdgeTxScanPlan {
+    /// Valid EdgeTX logs not yet recorded in `flight_source` (and not ignored).
+    pub new_files: Vec<PathBuf>,
+    /// Valid EdgeTX logs matching an existing `edgetx:file:<filename>:<size>` entry,
+    /// paired with their owning `flight_id` (so continuation CSVs count as 1 flight).
+    pub already_imported: Vec<(PathBuf, i64)>,
+    /// Valid EdgeTX logs whose model name matches an active ignore rule.
+    pub ignored_models: Vec<(PathBuf, String)>,
+    /// `.csv` files that do not match `<model>-YYYY-MM-DD-HHMMSS.csv`.
+    pub invalid_names: Vec<PathBuf>,
+}
+
+impl EdgeTxScanPlan {
+    /// Total number of classified files across all buckets.
+    pub fn total_files(&self) -> usize {
+        self.new_files.len()
+            + self.already_imported.len()
+            + self.ignored_models.len()
+            + self.invalid_names.len()
+    }
+
+    /// Number of distinct flights represented by [`Self::already_imported`]
+    /// (two continuation CSVs that merged into one flight count as 1).
+    pub fn already_imported_flight_count(&self) -> usize {
+        let distinct: HashSet<i64> = self
+            .already_imported
+            .iter()
+            .map(|(_, flight_id)| *flight_id)
+            .collect();
+        distinct.len()
+    }
+
+    /// Candidate paths that will actually be read by the import pipeline.
+    pub fn candidate_paths(&self, include_already_imported: bool) -> Vec<PathBuf> {
+        let mut out = self.new_files.clone();
+        if include_already_imported {
+            out.extend(self.already_imported.iter().map(|(p, _)| p.clone()));
+        }
+        out.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+        out
+    }
+}
+
+/// Classify candidate EdgeTX CSV paths using filename parsing, active ignore rules,
+/// and `flight_source` metadata keys (`edgetx:file:<name>:<size>`) — reading zero
+/// file contents from disk / USB.
+pub fn classify_edgetx_paths(
+    conn: &mut SqliteConnection,
+    paths: &[PathBuf],
+) -> Result<EdgeTxScanPlan, DbError> {
+    let known_file_fps = db::imports::known_edgetx_file_fingerprints(conn)?;
+    let ignored_keys = db::import_rules::ignored_source_keys(conn)?;
+
+    let mut plan = EdgeTxScanPlan::default();
+    for path in paths {
+        let Some(filename) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            plan.invalid_names.push(path.clone());
+            continue;
+        };
+        let Some(model_name) = parse_model_name(&filename) else {
+            plan.invalid_names.push(path.clone());
+            continue;
+        };
+        let key = db::import_rules::normalize_source_key(&model_name);
+        if !key.is_empty() && ignored_keys.contains(&key) {
+            plan.ignored_models.push((path.clone(), model_name));
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(path) {
+            let file_fp = edgetx_file_fingerprint(&filename, meta.len());
+            if let Some(&flight_id) = known_file_fps.get(&file_fp) {
+                plan.already_imported.push((path.clone(), flight_id));
+                continue;
+            }
+        }
+        plan.new_files.push(path.clone());
+    }
+
+    plan.new_files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    plan.already_imported
+        .sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
+    plan.ignored_models
+        .sort_by(|(a, _), (b, _)| a.file_name().cmp(&b.file_name()));
+    plan.invalid_names
+        .sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    Ok(plan)
+}
+
 /// One deduped model entry per flown model (first-seen order); EdgeTX logs carry no
 /// battery info, so `batteries` is always empty here.
-fn build_import(flights: Vec<ParsedFlight>) -> ParsedImport {
+pub(crate) fn build_import(flights: Vec<ParsedFlight>) -> ParsedImport {
     let mut models: Vec<ParsedModel> = Vec::new();
     for flight in &flights {
         if !models
@@ -395,15 +501,11 @@ pub fn parse_edgetx_dir(
             )?;
         }
         // Hash the exact raw file bytes for content-based flight deduplication,
-        // then decode lossy UTF-8 like the backend's `readFileSync(…, 'utf8')`.
+        // attach file-metadata fingerprint, and decode lossy UTF-8 like the
+        // backend's `readFileSync(…, 'utf8')`.
         let raw_bytes = fs::read(dir.join(file))?;
-        let fingerprint = edgetx_fingerprint(&raw_bytes);
-        let content = String::from_utf8_lossy(&raw_bytes).into_owned();
-        match parse_edgetx_file(file, &content) {
-            Some(mut flight) => {
-                flight.fingerprints = vec![fingerprint];
-                flights.push(flight);
-            }
+        match parse_edgetx_bytes(file, &raw_bytes) {
+            Some(flight) => flights.push(flight),
             None => skipped_files += 1,
         }
     }

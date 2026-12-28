@@ -13,12 +13,15 @@
 //! Datetimes are stored as UTC `NaiveDateTime` (the convention of the whole db layer;
 //! see [`crate::format::timestamp`] for the local-time rendering).
 
+use std::collections::HashMap;
+
 use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
-use super::schema::{flight, flight_telemetry_point, import};
+use super::schema::{flight, flight_source, flight_telemetry_point, import};
 use super::DbError;
+use crate::import::fingerprint::{EDGETX_FILE_PREFIX, EDGETX_SHA256_PREFIX};
 
 /// Lifecycle state of an import, mirroring the backend's `ImportStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,6 +434,109 @@ pub fn mark_stale_running_stopped(conn: &mut SqliteConnection) -> Result<usize, 
         ))
         .execute(conn)?;
     Ok(swept)
+}
+
+/// All known EdgeTX file-metadata fingerprints (`edgetx:file:<filename>:<size>`)
+/// mapped to their owning `flight_id`. Used for fast pre-flight USB filtering
+/// without reading file contents.
+pub fn known_edgetx_file_fingerprints(
+    conn: &mut SqliteConnection,
+) -> Result<HashMap<String, i64>, DbError> {
+    let pattern = format!("{EDGETX_FILE_PREFIX}%");
+    let rows: Vec<(String, i64)> = flight_source::table
+        .filter(flight_source::fingerprint.like(pattern))
+        .select((flight_source::fingerprint, flight_source::flight_id))
+        .load::<(String, i64)>(conn)?;
+    Ok(rows.into_iter().collect())
+}
+
+/// True when `flight_source` has at least one `edgetx:sha256:%` row and zero
+/// `edgetx:file:%` rows — the fast startup gate for the one-time backfill pass.
+pub fn has_edgetx_sha_without_file_metadata(conn: &mut SqliteConnection) -> Result<bool, DbError> {
+    let has_sha = flight_source::table
+        .filter(flight_source::fingerprint.like(format!("{EDGETX_SHA256_PREFIX}%")))
+        .select(flight_source::id)
+        .first::<i64>(conn)
+        .optional()?
+        .is_some();
+    if !has_sha {
+        return Ok(false);
+    }
+    let has_file = flight_source::table
+        .filter(flight_source::fingerprint.like(format!("{EDGETX_FILE_PREFIX}%")))
+        .select(flight_source::id)
+        .first::<i64>(conn)
+        .optional()?
+        .is_some();
+    Ok(!has_file)
+}
+
+/// Look up the `flight_id` associated with an exact `flight_source.fingerprint`.
+pub fn find_flight_id_by_fingerprint(
+    conn: &mut SqliteConnection,
+    fingerprint: &str,
+) -> Result<Option<i64>, DbError> {
+    let found = flight_source::table
+        .filter(flight_source::fingerprint.eq(fingerprint))
+        .select(flight_source::flight_id)
+        .first::<i64>(conn)
+        .optional()?;
+    Ok(found)
+}
+
+/// Persist one `(flight_id, fingerprint)` pair in `flight_source`, ignoring duplicates.
+pub fn record_flight_source_fingerprint(
+    conn: &mut SqliteConnection,
+    flight_id: i64,
+    fingerprint: &str,
+) -> Result<(), DbError> {
+    if fingerprint.is_empty() {
+        return Ok(());
+    }
+    diesel::insert_or_ignore_into(flight_source::table)
+        .values((
+            flight_source::flight_id.eq(flight_id),
+            flight_source::fingerprint.eq(fingerprint),
+        ))
+        .execute(conn)?;
+    Ok(())
+}
+
+/// Batch-insert `(flight_id, fingerprint)` pairs into `flight_source` inside a
+/// single immediate transaction, returning how many new rows were inserted.
+pub fn record_flight_source_fingerprints_batch(
+    conn: &mut SqliteConnection,
+    entries: &[(i64, String)],
+) -> Result<usize, DbError> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    conn.immediate_transaction(|tx| {
+        let mut inserted = 0usize;
+        for (flight_id, fp) in entries {
+            if fp.is_empty() {
+                continue;
+            }
+            inserted += diesel::insert_or_ignore_into(flight_source::table)
+                .values((
+                    flight_source::flight_id.eq(*flight_id),
+                    flight_source::fingerprint.eq(fp.as_str()),
+                ))
+                .execute(tx)?;
+        }
+        Ok(inserted)
+    })
+}
+
+/// Non-empty `raw_data_path` directories recorded for EdgeTX imports (used by
+/// the one-time startup metadata backfill).
+pub fn edgetx_raw_data_paths(conn: &mut SqliteConnection) -> Result<Vec<String>, DbError> {
+    let paths: Vec<String> = import::table
+        .filter(import::format.eq("edgetx"))
+        .filter(import::raw_data_path.ne(""))
+        .select(import::raw_data_path)
+        .load::<String>(conn)?;
+    Ok(paths)
 }
 
 #[cfg(test)]

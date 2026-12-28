@@ -54,12 +54,13 @@ use crate::db::{self, flights, import_rules, models, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::device::watcher::{self, DeviceWatcherHandle};
 use crate::device::{DetectedEdgeTxDevice, DeviceEvent};
+use crate::import::edgetx::{EdgeTxScanPlan, classify_edgetx_paths};
 use crate::import::progress::{ImportProgressEvent, ProgressSink};
 use crate::import::service;
 use crate::import::vbar::VbarCredentials;
 use crate::notifications::{
-    ActiveImport, BannerAction, BannerActionStyle, BannerTone, NotificationAction,
-    NotificationBanner, NotificationStore, ProjectionInput, project_banners,
+    ActiveImport, BannerAction, BannerActionStyle, BannerTone, DetectedDevicePrompt,
+    NotificationAction, NotificationBanner, NotificationStore, ProjectionInput, project_banners,
 };
 
 /// Top-level screens of the app.
@@ -528,6 +529,20 @@ pub struct State {
     /// EdgeTX drop form: chosen CSV paths (csv-filtered, deduped by name, like
     /// the web's `EdgetxDropForm`).
     pub edgetx_files: Vec<PathBuf>,
+    /// Pre-flight metadata classification of [`State::edgetx_files`] (new vs.
+    /// already imported vs. ignored vs. invalid).
+    pub edgetx_scan: EdgeTxScanPlan,
+    /// True while the background metadata scan of `edgetx_files` is in flight.
+    pub edgetx_scanning: bool,
+    /// When true, the EdgeTX form also includes already-imported files in the run.
+    pub edgetx_include_already_imported: bool,
+    /// Monotonic generation counter guarding [`State::edgetx_scan_latest`].
+    edgetx_scan_gen: u64,
+    /// Dedicated slot for classifying `edgetx_files` against SQLite + `stat` metadata.
+    pub edgetx_scan_latest: Latest<(u64, Result<EdgeTxScanPlan, String>)>,
+    /// Source paths and `include_already_imported` flag stashed between instant
+    /// Phase 1 (`start_edge_tx_import`) and Phase 2 (`run_edge_tx_pipeline`).
+    edgetx_run_request: Option<(Vec<PathBuf>, bool)>,
     /// Whether the drop zone is hovered during a drag (highlight the border).
     pub edgetx_hover: bool,
     /// VBar credentials form fields (the web's `VbarCredentialsForm`). The
@@ -591,6 +606,12 @@ pub struct State {
     active_imports: BTreeMap<i64, ActiveImport>,
     /// Currently mounted EdgeTX storage devices containing importable logs.
     detected_devices: BTreeMap<String, DetectedEdgeTxDevice>,
+    /// Metadata scan plans for mounted devices keyed by `device.id`.
+    detected_device_scans: HashMap<String, EdgeTxScanPlan>,
+    /// Monotonic generation counter guarding [`State::device_scans_latest`].
+    device_scans_gen: u64,
+    /// Dedicated slot for classifying mounted devices' log lists against SQLite.
+    pub device_scans_latest: Latest<(u64, Vec<(String, EdgeTxScanPlan)>)>,
     /// Device IDs dismissed by the user for the current mount session (cleared
     /// when the device disconnects so reconnecting prompts again).
     dismissed_devices: HashSet<String>,
@@ -682,6 +703,12 @@ impl State {
             manual_minutes: TextEdit::default(),
             manual_seconds: TextEdit::default(),
             edgetx_files: Vec::new(),
+            edgetx_scan: EdgeTxScanPlan::default(),
+            edgetx_scanning: false,
+            edgetx_include_already_imported: false,
+            edgetx_scan_gen: 0,
+            edgetx_scan_latest: Latest::default(),
+            edgetx_run_request: None,
             edgetx_hover: false,
             vbar_username: TextEdit::default(),
             vbar_password: TextEdit::default(),
@@ -705,6 +732,9 @@ impl State {
             import_rule_remove_latest: Latest::default(),
             active_imports: BTreeMap::new(),
             detected_devices: BTreeMap::new(),
+            detected_device_scans: HashMap::new(),
+            device_scans_gen: 0,
+            device_scans_latest: Latest::default(),
             dismissed_devices: HashSet::new(),
             notifications: NotificationStore::default(),
             device_event_queue: Arc::new(Mutex::new(Vec::new())),
@@ -731,10 +761,19 @@ impl State {
     /// Project active top-of-app notification banners (errors, EdgeTX device
     /// prompts, running imports, and discrete alerts) for [`crate::ui::notifications`].
     pub fn active_banners(&self) -> Vec<NotificationBanner> {
-        let visible_devices: Vec<&DetectedEdgeTxDevice> = self
+        let visible_devices: Vec<DetectedDevicePrompt<'_>> = self
             .detected_devices
             .values()
             .filter(|dev| !self.dismissed_devices.contains(&dev.id))
+            .filter_map(|dev| {
+                let plan = self.detected_device_scans.get(&dev.id)?;
+                Some(DetectedDevicePrompt {
+                    device: dev,
+                    new_count: plan.new_files.len(),
+                    already_imported_count: plan.already_imported.len(),
+                    ignored_count: plan.ignored_models.len(),
+                })
+            })
             .collect();
         project_banners(ProjectionInput {
             active_imports: &self.active_imports,
@@ -763,7 +802,10 @@ impl State {
                     return;
                 };
                 self.dismissed_devices.insert(device_id);
-                self.start_edgetx_from_paths(files);
+                // Pass all device log files with `include_already_imported = false`:
+                // Phase 2 skips already-imported / ignored files via metadata (0 USB
+                // bytes read) while recording accurate skipped warnings on the row.
+                self.start_edgetx_from_paths(files, false);
             }
             NotificationAction::ReviewDeviceFiles { device_id } => {
                 let Some(files) = self
@@ -773,11 +815,22 @@ impl State {
                 else {
                     return;
                 };
+                let cached_scan = self.detected_device_scans.get(&device_id).cloned();
                 self.dismissed_devices.insert(device_id);
                 self.route = Route::Import;
                 self.go_step(ImportStep::EdgeTx);
                 self.edgetx_files.clear();
-                self.add_edgetx_paths(&files);
+                self.edgetx_include_already_imported = false;
+                if let Some(plan) = cached_scan {
+                    // Use the device's already-computed scan plan immediately so
+                    // the form renders without flashing "Checking…".
+                    self.edgetx_scan_gen += 1;
+                    self.edgetx_files = files;
+                    self.edgetx_scan = plan;
+                    self.edgetx_scanning = false;
+                } else {
+                    self.add_edgetx_paths(&files);
+                }
             }
             NotificationAction::DismissDevice { device_id } => {
                 self.dismissed_devices.insert(device_id);
@@ -2158,24 +2211,49 @@ impl State {
     }
 
     /// Start the EdgeTX import with the chosen files (background): phase 1 creates
-    /// the row + saves the raw files and returns the id; phase 2 (fired from the
-    /// id's landing) runs parse → persist on its own worker thread while the
-    /// history table shows the row's progress live alongside any other running
-    /// imports.
+    /// the row + empty archive directory immediately (no slow USB copy); phase 2
+    /// pre-filters and reads only new files sequentially with live progress + Stop.
     pub fn submit_edgetx(&mut self) {
+        if self.edgetx_scanning {
+            return;
+        }
+        let target_count = self.edgetx_selected_import_count();
+        if target_count == 0 {
+            return;
+        }
         let files = self.edgetx_files.clone();
-        self.start_edgetx_from_paths(files);
+        let include_already = self.edgetx_include_already_imported;
+        self.start_edgetx_from_paths(files, include_already);
+    }
+
+    /// Number of candidate EdgeTX files that will actually be read on submit.
+    pub fn edgetx_selected_import_count(&self) -> usize {
+        if self.edgetx_include_already_imported {
+            self.edgetx_scan.new_files.len() + self.edgetx_scan.already_imported.len()
+        } else {
+            self.edgetx_scan.new_files.len()
+        }
+    }
+
+    /// Toggle whether the EdgeTX drop form also re-checks already-imported files.
+    pub fn toggle_edgetx_include_already_imported(&mut self) {
+        self.edgetx_include_already_imported = !self.edgetx_include_already_imported;
     }
 
     /// Kick off an EdgeTX import from an explicit list of CSV paths (used by both
     /// the EdgeTX drop form and the USB storage detection banner).
-    pub fn start_edgetx_from_paths(&mut self, files: Vec<PathBuf>) {
+    pub fn start_edgetx_from_paths(
+        &mut self,
+        files: Vec<PathBuf>,
+        include_already_imported: bool,
+    ) {
         if self.import_action_busy() || files.is_empty() {
             return;
         }
         let config = self.config.clone();
         self.import_error = None;
         self.edgetx_saving = true;
+        self.edgetx_run_request = Some((files.clone(), include_already_imported));
         self.import_action.request((), move |_| {
             let outcome = service::start_edge_tx_import(&config, &files)
                 .map_err(|err| err.to_string());
@@ -2378,8 +2456,7 @@ impl State {
 
     /// Add dropped/picked paths to the EdgeTX drop form: keep CSV files, recursing
     /// into dropped folders (the web's `filesFromDataTransfer` walks the entry API's
-    /// folders), deduped by file name. The directory walk reads metadata only, so
-    /// it stays cheap enough for the UI thread.
+    /// folders), deduped by file name, then kick off a fast background metadata scan.
     pub fn add_edgetx_paths(&mut self, paths: &[PathBuf]) {
         for path in paths {
             if path.is_dir() {
@@ -2388,17 +2465,111 @@ impl State {
                 push_unique_by_name(&mut self.edgetx_files, path.clone());
             }
         }
+        self.refresh_edgetx_scan();
     }
 
     /// Remove one file from the drop form's list by path (matching the row's
-    /// name-based identity).
+    /// name-based identity) and refresh the metadata scan.
     pub fn remove_edgetx_file(&mut self, path: &Path) {
         self.edgetx_files.retain(|existing| existing != path);
+        self.refresh_edgetx_scan();
     }
 
     /// Empty the drop form's list (the web's "Clear all").
     pub fn clear_edgetx_files(&mut self) {
         self.edgetx_files.clear();
+        self.edgetx_scan = EdgeTxScanPlan::default();
+        self.edgetx_scanning = false;
+        self.edgetx_include_already_imported = false;
+        self.edgetx_scan_gen += 1;
+    }
+
+    /// Classify [`State::edgetx_files`] against SQLite + file sizes in the background.
+    fn refresh_edgetx_scan(&mut self) {
+        self.edgetx_scan_gen += 1;
+        let scan_gen = self.edgetx_scan_gen;
+        if self.edgetx_files.is_empty() {
+            self.edgetx_scan = EdgeTxScanPlan::default();
+            self.edgetx_scanning = false;
+            return;
+        }
+        self.edgetx_scanning = true;
+        let db_path = self.config.db_path.clone();
+        let files = self.edgetx_files.clone();
+        self.edgetx_scan_latest
+            .request((scan_gen, files), move |(scan_gen, files)| {
+                let outcome = (|| -> Result<EdgeTxScanPlan, String> {
+                    let mut conn = db::connect(&db_path).map_err(|err| err.to_string())?;
+                    classify_edgetx_paths(&mut conn, &files).map_err(|err| err.to_string())
+                })();
+                (scan_gen, outcome)
+            });
+    }
+
+    /// Classify all currently mounted EdgeTX devices in the background so USB
+    /// banners always reflect accurate new vs. already-imported counts.
+    fn refresh_device_scans(&mut self) {
+        self.device_scans_gen += 1;
+        let scan_gen = self.device_scans_gen;
+        if self.detected_devices.is_empty() {
+            self.detected_device_scans.clear();
+            return;
+        }
+        let db_path = self.config.db_path.clone();
+        let jobs: Vec<(String, Vec<PathBuf>)> = self
+            .detected_devices
+            .iter()
+            .map(|(id, dev)| (id.clone(), dev.log_files.clone()))
+            .collect();
+        self.device_scans_latest
+            .request((scan_gen, jobs), move |(scan_gen, jobs)| {
+                let Ok(mut conn) = db::connect(&db_path) else {
+                    return (scan_gen, Vec::new());
+                };
+                let mut results = Vec::with_capacity(jobs.len());
+                for (id, files) in jobs {
+                    if let Ok(plan) = classify_edgetx_paths(&mut conn, &files) {
+                        results.push((id, plan));
+                    }
+                }
+                (scan_gen, results)
+            });
+    }
+
+    fn apply_edgetx_scan(
+        &mut self,
+        (scan_gen, result): (u64, Result<EdgeTxScanPlan, String>),
+    ) -> bool {
+        if scan_gen != self.edgetx_scan_gen {
+            return false;
+        }
+        self.edgetx_scanning = false;
+        match result {
+            Ok(plan) => {
+                self.edgetx_scan = plan;
+            }
+            Err(err) => {
+                self.import_error = Some(err);
+            }
+        }
+        true
+    }
+
+    fn apply_device_scans(
+        &mut self,
+        (scan_gen, scans): (u64, Vec<(String, EdgeTxScanPlan)>),
+    ) -> bool {
+        if scan_gen != self.device_scans_gen {
+            return false;
+        }
+        let mut changed = false;
+        for (id, plan) in scans {
+            if self.detected_devices.contains_key(&id) {
+                self.detected_device_scans.insert(id, plan);
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// (Re)fetch the import history list. The first fetch hides the card until it
@@ -2537,9 +2708,10 @@ impl State {
             }
             FormActionKind::EdgeTxStart => {
                 self.edgetx_saving = false;
+                let run_request = self.edgetx_run_request.take();
                 match result {
                     Ok(import_id) => {
-                        self.edgetx_files.clear();
+                        self.clear_edgetx_files();
                         // Back on the chooser — which *is* the progress UI: the
                         // new row appears at the top of the table and streams
                         // its progress through the pushed progress events. If
@@ -2549,7 +2721,8 @@ impl State {
                             self.go_step(ImportStep::Chooser);
                             self.refresh_history();
                         }
-                        self.start_pipeline(import_id, None);
+                        let (source_files, include_already) = run_request.unwrap_or_default();
+                        self.start_edgetx_pipeline(import_id, source_files, include_already);
                     }
                     Err(err) => {
                         // No row was created; phase 2 must not run.
@@ -2575,8 +2748,9 @@ impl State {
                             self.go_step(ImportStep::Chooser);
                             self.refresh_history();
                         }
-                        let creds = self.vbar_run_creds.take();
-                        self.start_pipeline(import_id, creds);
+                        if let Some(creds) = self.vbar_run_creds.take() {
+                            self.start_vbar_pipeline(import_id, creds);
+                        }
                     }
                     Err(err) => {
                         // No row was created; phase 2 must not run.
@@ -2646,41 +2820,52 @@ impl State {
         self.refresh_import_rules();
         self.refresh_dashboard();
         self.refresh_flights_list_if_loaded();
+        self.refresh_device_scans();
+        if !self.edgetx_files.is_empty() {
+            self.refresh_edgetx_scan();
+        }
         true
     }
 
-    /// Run the phase-2 pipeline (parse → persist) for a started import on its own
-    /// background thread: the history table shows the row's progress live — the
-    /// pipeline pushes snapshots to [`State::progress_queue`] and wakes the app —
-    /// and the completion event flips the row out of `running`. Multiple imports
-    /// may run concurrently (download/parse in parallel, DB persist serialized).
-    fn start_pipeline(&mut self, import_id: i64, creds: Option<VbarCredentials>) {
-        let format = if creds.is_some() {
-            service::FORMAT_VBAR
-        } else {
-            service::FORMAT_EDGETX
-        };
+    /// Run the Phase 2 EdgeTX pipeline (pre-filter → single-pass read/archive →
+    /// parse → persist) on its own background thread.
+    fn start_edgetx_pipeline(
+        &mut self,
+        import_id: i64,
+        source_files: Vec<PathBuf>,
+        include_already_imported: bool,
+    ) {
         self.active_imports
-            .insert(import_id, ActiveImport::new(import_id, format));
+            .insert(import_id, ActiveImport::new(import_id, service::FORMAT_EDGETX));
         let (run_id, cancel) = self.start_cancel_token(import_id);
         let sink = ProgressSink::new(self.progress_queue.clone(), self.waker.clone());
         let config = self.config.clone();
-        match creds {
-            None => {
-                self.spawn_pipeline(run_id, PipelineActionKind::EdgeTxPipeline(import_id), move || {
-                    service::run_edge_tx_pipeline(&config, import_id, cancel, Some(sink))
-                        .map(|()| import_id)
-                        .map_err(|err| err.to_string())
-                });
-            }
-            Some(creds) => {
-                self.spawn_pipeline(run_id, PipelineActionKind::VbarPipeline(import_id), move || {
-                    service::run_vbar_pipeline(&config, import_id, &creds, cancel, Some(sink))
-                        .map(|()| import_id)
-                        .map_err(|err| err.to_string())
-                });
-            }
-        }
+        self.spawn_pipeline(run_id, PipelineActionKind::EdgeTxPipeline(import_id), move || {
+            service::run_edge_tx_pipeline(
+                &config,
+                import_id,
+                &source_files,
+                include_already_imported,
+                cancel,
+                Some(sink),
+            )
+            .map(|()| import_id)
+            .map_err(|err| err.to_string())
+        });
+    }
+
+    /// Run the Phase 2 VBar Cloud pipeline on its own background thread.
+    fn start_vbar_pipeline(&mut self, import_id: i64, creds: VbarCredentials) {
+        self.active_imports
+            .insert(import_id, ActiveImport::new(import_id, service::FORMAT_VBAR));
+        let (run_id, cancel) = self.start_cancel_token(import_id);
+        let sink = ProgressSink::new(self.progress_queue.clone(), self.waker.clone());
+        let config = self.config.clone();
+        self.spawn_pipeline(run_id, PipelineActionKind::VbarPipeline(import_id), move || {
+            service::run_vbar_pipeline(&config, import_id, &creds, cancel, Some(sink))
+                .map(|()| import_id)
+                .map_err(|err| err.to_string())
+        });
     }
 
     /// Drop `import_id`'s cancel token only if it still belongs to `run_id`
@@ -2747,6 +2932,10 @@ impl State {
         self.refresh_import_rules();
         self.refresh_dashboard();
         self.refresh_flights_list_if_loaded();
+        self.refresh_device_scans();
+        if !self.edgetx_files.is_empty() {
+            self.refresh_edgetx_scan();
+        }
     }
 
     fn push_import_error_notification(
@@ -2781,18 +2970,25 @@ impl State {
             std::mem::take(&mut *queue)
         };
         let mut changed = false;
+        let mut need_scan = false;
         for event in events {
             match event {
                 DeviceEvent::Connected(device) => {
                     self.dismissed_devices.remove(&device.id);
+                    self.detected_device_scans.remove(&device.id);
                     self.detected_devices.insert(device.id.clone(), device);
+                    need_scan = true;
                     changed = true;
                 }
                 DeviceEvent::Disconnected { device_id } => {
                     self.dismissed_devices.remove(&device_id);
+                    self.detected_device_scans.remove(&device_id);
                     changed |= self.detected_devices.remove(&device_id).is_some();
                 }
             }
+        }
+        if need_scan {
+            self.refresh_device_scans();
         }
         changed
     }
@@ -2857,6 +3053,10 @@ impl State {
             self.import_error = Some(err);
         }
         self.refresh_import_rules();
+        self.refresh_device_scans();
+        if !self.edgetx_files.is_empty() {
+            self.refresh_edgetx_scan();
+        }
         true
     }
 
@@ -2986,6 +3186,12 @@ pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     }
     if let Some(outcome) = state.import_rule_remove_latest.take() {
         changed |= state.apply_import_rule_remove(outcome);
+    }
+    if let Some(outcome) = state.edgetx_scan_latest.take() {
+        changed |= state.apply_edgetx_scan(outcome);
+    }
+    if let Some(outcome) = state.device_scans_latest.take() {
+        changed |= state.apply_device_scans(outcome);
     }
 
     // The running pipelines' progress snapshots: this is what makes a running
@@ -3562,7 +3768,7 @@ mod tests {
         s.route = Route::Dashboard;
 
         // Start a pipeline directly (without ever opening the Import screen).
-        s.start_pipeline(21, None);
+        s.start_edgetx_pipeline(21, Vec::new(), false);
         assert_eq!(s.active_banners().len(), 1);
         assert_eq!(s.active_banners()[0].tone, BannerTone::Progress);
 
@@ -3600,7 +3806,7 @@ mod tests {
 
         let (_db, mut s) = state_on("banner-stop-import");
         s.route = Route::Dashboard;
-        s.start_pipeline(30, None);
+        s.start_edgetx_pipeline(30, Vec::new(), false);
         let run_id = s.running_cancels.get(&30).expect("run 30").0;
         assert_eq!(s.active_banners().len(), 1);
 
@@ -3638,10 +3844,32 @@ mod tests {
         let mut tx = Tx::default();
         assert!(poll(&mut s, &mut tx));
 
+        // Simulate the background scan landing with 1 new file.
+        let scan_gen = s.device_scans_gen;
+        let scan_new = super::EdgeTxScanPlan {
+            new_files: device.log_files.clone(),
+            ..Default::default()
+        };
+        assert!(s.apply_device_scans((scan_gen, vec![(device.id.clone(), scan_new.clone())])));
+
         let banners = s.active_banners();
         assert_eq!(banners.len(), 1);
         assert_eq!(banners[0].tone, BannerTone::Action);
         assert!(banners[0].title.contains("TX16S"));
+
+        // When all files on the device are already imported, show "Up to date, no new flights".
+        let scan_up_to_date = super::EdgeTxScanPlan {
+            already_imported: vec![(device.log_files[0].clone(), 42)],
+            ..Default::default()
+        };
+        assert!(s.apply_device_scans((scan_gen, vec![(device.id.clone(), scan_up_to_date)])));
+        let up_to_date_banners = s.active_banners();
+        assert_eq!(up_to_date_banners.len(), 1);
+        assert_eq!(up_to_date_banners[0].tone, BannerTone::Success);
+        assert_eq!(up_to_date_banners[0].title, "Up to date, no new flights");
+
+        // Restore new-file scan and verify dismiss / disconnect / reconnect / review.
+        assert!(s.apply_device_scans((scan_gen, vec![(device.id.clone(), scan_new.clone())])));
 
         // Dismiss hides the banner until unplugged and reconnected.
         s.handle_notification_action(NotificationAction::DismissDevice {
@@ -3649,7 +3877,7 @@ mod tests {
         });
         assert!(s.active_banners().is_empty());
 
-        // Disconnect + reconnect prompts again.
+        // Disconnect + reconnect prompts again once scanned.
         s.device_event_queue
             .lock()
             .unwrap()
@@ -3662,6 +3890,8 @@ mod tests {
             .push(DeviceEvent::Connected(device.clone()));
         let mut tx2 = Tx::default();
         assert!(poll(&mut s, &mut tx2));
+        let gen2 = s.device_scans_gen;
+        assert!(s.apply_device_scans((gen2, vec![(device.id.clone(), scan_new)])));
         assert_eq!(s.active_banners().len(), 1);
 
         // Review files opens the EdgeTX drop form pre-populated with the device's CSVs.

@@ -89,9 +89,28 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+/// Prefix for EdgeTX content SHA-256 fingerprints (`edgetx:sha256:<hex>`).
+pub const EDGETX_SHA256_PREFIX: &str = "edgetx:sha256:";
+
+/// Prefix for EdgeTX file-metadata fingerprints (`edgetx:file:<filename>:<byte_size>`).
+/// Used for fast pre-flight USB filtering without reading file contents; content-based
+/// deduplication during `persist` still matches canonical `edgetx:sha256:...` keys.
+pub const EDGETX_FILE_PREFIX: &str = "edgetx:file:";
+
 /// Content fingerprint for one raw EdgeTX CSV log file.
 pub fn edgetx_fingerprint(raw_bytes: &[u8]) -> String {
-    format!("edgetx:sha256:{}", sha256_hex(raw_bytes))
+    format!("{EDGETX_SHA256_PREFIX}{}", sha256_hex(raw_bytes))
+}
+
+/// File-metadata fingerprint for one EdgeTX CSV file (`filename` + exact byte length).
+pub fn edgetx_file_fingerprint(filename: &str, byte_size: u64) -> String {
+    format!("{EDGETX_FILE_PREFIX}{filename}:{byte_size}")
+}
+
+/// True when `fingerprint` is a metadata pre-filter key (`edgetx:file:...`) rather
+/// than a canonical content/ID fingerprint (`edgetx:sha256:...` or `vbar:...`).
+pub fn is_metadata_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.starts_with(EDGETX_FILE_PREFIX)
 }
 
 /// Native ID fingerprint for one VBar Cloud flight (`source_id`, e.g. `"F12345"`).
@@ -126,6 +145,12 @@ mod tests {
             fp,
             "edgetx:sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(vbar_fingerprint("F12345"), "vbar:F12345");
+        assert!(!is_metadata_fingerprint(&fp));
+        let file_fp = edgetx_file_fingerprint("Logo700-2026-08-29-152349.csv", 12345);
+        assert_eq!(file_fp, "edgetx:file:Logo700-2026-08-29-152349.csv:12345");
+        assert!(is_metadata_fingerprint(&file_fp));
+        let vbar = vbar_fingerprint("F12345");
+        assert_eq!(vbar, "vbar:F12345");
+        assert!(!is_metadata_fingerprint(&vbar));
     }
 }

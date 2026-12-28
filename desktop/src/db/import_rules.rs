@@ -307,6 +307,15 @@ pub fn find_target_model_id(
     Ok(found.flatten())
 }
 
+/// All normalized `source_key`s currently marked as ignored (`target_model_id IS NULL`).
+pub fn ignored_source_keys(conn: &mut SqliteConnection) -> Result<HashSet<String>, DbError> {
+    let keys: Vec<String> = model_import_rule::table
+        .filter(model_import_rule::target_model_id.is_null())
+        .select(model_import_rule::source_key)
+        .load::<String>(conn)?;
+    Ok(keys.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

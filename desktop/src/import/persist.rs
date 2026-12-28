@@ -21,6 +21,7 @@ use chrono::{NaiveDateTime, Utc};
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 
+use super::fingerprint::is_metadata_fingerprint;
 use super::progress::ProgressReporter;
 use super::types::{ParsedImport, ParsedTelemetryPoint};
 use super::ImportError;
@@ -187,17 +188,23 @@ pub fn persist_parsed_import(
     Ok(summary)
 }
 
-/// Find an already-imported flight matching any incoming fingerprint in
-/// `flight_source`, falling back to `flight.date` for pre-migration rows.
+/// Find an already-imported flight matching any canonical content/ID fingerprint in
+/// `flight_source` (ignoring `edgetx:file:...` pre-filter keys), falling back to
+/// `flight.date` for pre-migration rows.
 fn find_existing_flight(
     conn: &mut SqliteConnection,
     fingerprints: &[String],
     date: NaiveDateTime,
 ) -> Result<Option<(i64, Option<i64>)>, DbError> {
-    if !fingerprints.is_empty() {
+    let canonical: Vec<&str> = fingerprints
+        .iter()
+        .map(String::as_str)
+        .filter(|fp| !is_metadata_fingerprint(fp))
+        .collect();
+    if !canonical.is_empty() {
         let by_fp = flight_source::table
             .inner_join(flight::table.on(flight_source::flight_id.eq(flight::id)))
-            .filter(flight_source::fingerprint.eq_any(fingerprints))
+            .filter(flight_source::fingerprint.eq_any(&canonical))
             .select((flight::id, flight::battery_id))
             .first::<(i64, Option<i64>)>(conn)
             .optional()?;

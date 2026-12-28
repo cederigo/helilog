@@ -13,12 +13,13 @@
 //! ([`crate::state::poll`] drains them). The web's `window.confirm` has no
 //! counterpart here, so the history's delete uses a two-step inline confirm.
 
+use std::path::Path;
+
 use rune::{Color, Cursor, El, FileDialogOptions, TextStyle, Tx, col, row, text};
 
 use crate::db::import_rules::ModelImportRule;
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::format;
-use crate::import::edgetx::parse_model_name;
 use crate::import::service;
 use crate::import::types::parse_warnings;
 use crate::state::{ImportStep, State};
@@ -935,33 +936,19 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
     form = form.child(drop_zone.key("drop-zone"));
 
     if !s.edgetx_files.is_empty() {
-        form = form.child(edgetx_file_list(s, p).key("file-list"));
+        form = form.child(edgetx_selection_section(s, p).key("file-list"));
     }
 
-    // Files that do not match `<model>-YYYY-MM-DD-HHMMSS.csv` are skipped by
-    // the parser — warn up front, like the web.
-    let skipped = s
-        .edgetx_files
-        .iter()
-        .filter(|path| {
-            parse_model_name(
-                &path
-                    .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or_default(),
-            )
-            .is_none()
-        })
-        .count();
-    if skipped > 0 {
+    let invalid_count = s.edgetx_scan.invalid_names.len();
+    if !s.edgetx_files.is_empty() && !s.edgetx_scanning && invalid_count > 0 {
         form = form.child(
             alert(
                 p,
                 None,
                 &format!(
                     "{} file{} don't match the EdgeTX name pattern <model>-YYYY-MM-DD-HHMMSS.csv and will be skipped by the parser.",
-                    skipped,
-                    if skipped == 1 { "" } else { "s" }
+                    invalid_count,
+                    if invalid_count == 1 { "" } else { "s" }
                 ),
                 false,
             )
@@ -969,26 +956,36 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         );
     }
 
-    let count = s.edgetx_files.len();
+    let target_count = s.edgetx_selected_import_count();
+    let has_already_imported = !s.edgetx_scan.already_imported.is_empty();
     form = form
         .child(
             row()
                 .gap(8.0)
                 .key("form-actions")
-                .child(if count == 0 {
-                    disabled_button(p, "Import", Variant::Primary)
+                .child(if s.edgetx_files.is_empty() {
+                    disabled_button(p, "Import", Variant::Primary).key("submit-edgetx-empty")
+                } else if s.edgetx_scanning {
+                    disabled_button(p, "Checking…", Variant::Primary).key("submit-edgetx-checking")
                 } else if s.edgetx_saving {
-                    // Phase 1 (row + raw files) is in flight; the button stays
-                    // put until its landing navigates back to the chooser.
-                    disabled_button(p, "Importing…", Variant::Primary)
+                    disabled_button(p, "Starting…", Variant::Primary).key("submit-edgetx-starting")
+                } else if target_count == 0 {
+                    disabled_button(p, "Import", Variant::Primary).key("submit-edgetx-none")
                 } else {
-                    button(
-                        p,
-                        &format!("Import {count} file{}", if count == 1 { "" } else { "s" }),
-                        Variant::Primary,
-                    )
-                    .key("submit-edgetx")
-                    .on_press(|s: &mut State| s.submit_edgetx())
+                    let label = if !s.edgetx_include_already_imported && has_already_imported {
+                        format!(
+                            "Import {target_count} new file{}",
+                            if target_count == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "Import {target_count} file{}",
+                            if target_count == 1 { "" } else { "s" }
+                        )
+                    };
+                    button(p, &label, Variant::Primary)
+                        .key("submit-edgetx")
+                        .on_press(|s: &mut State| s.submit_edgetx())
                 })
                 .child(
                     button(p, "Cancel", Variant::Ghost)
@@ -999,23 +996,51 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
     form
 }
 
-/// The chosen-files list: a count header with "Clear all", then a scrollable
-/// bordered box of file rows with remove buttons.
-fn edgetx_file_list(s: &State, p: &Palette) -> El {
-    let count = s.edgetx_files.len();
+/// Summary breakdown, optional "Up to date, no new flights" notice, "Include
+/// already-imported files" toggle, and the scrollable file list for EdgeTX imports.
+fn edgetx_selection_section(s: &State, p: &Palette) -> El {
+    let total = s.edgetx_files.len();
+    let new_count = s.edgetx_scan.new_files.len();
+    let imported_count = s.edgetx_scan.already_imported.len();
+    let ignored_count = s.edgetx_scan.ignored_models.len();
+    let invalid_count = s.edgetx_scan.invalid_names.len();
+
+    let summary_text = if s.edgetx_scanning {
+        format!(
+            "Checking {total} file{}…",
+            if total == 1 { "" } else { "s" }
+        )
+    } else {
+        let mut parts = Vec::new();
+        if new_count > 0 {
+            parts.push(format!("{new_count} new"));
+        }
+        if imported_count > 0 {
+            parts.push(format!("{imported_count} already imported"));
+        }
+        if ignored_count > 0 {
+            parts.push(format!("{ignored_count} ignored"));
+        }
+        if invalid_count > 0 {
+            parts.push(format!("{invalid_count} invalid"));
+        }
+        if parts.is_empty() {
+            format!("{total} file{}", if total == 1 { "" } else { "s" })
+        } else {
+            parts.join(" · ")
+        }
+    };
+
     let header = row()
+        .key("edgetx-summary-header")
         .w_full()
         .justify_between()
         .center_y()
         .gap(8.0)
         .child(
-            text(format!(
-                "{} file{}",
-                count,
-                if count == 1 { "" } else { "s" }
-            ))
-            .font(SECTION)
-            .color(p.muted_foreground),
+            text(summary_text)
+                .font(SECTION)
+                .color(p.muted_foreground),
         )
         .child(
             text("Clear all")
@@ -1026,49 +1051,136 @@ fn edgetx_file_list(s: &State, p: &Palette) -> El {
                 .on_press(|s: &mut State| s.clear_edgetx_files()),
         );
 
-    let mut list = col()
-        .w_full()
-        .max_h(224.0)
-        .scroll(rune::ScrollSpec::default())
-        .radius(theme::RADIUS_CONTROL)
-        .border(1.0, p.border)
-        .px(8.0)
-        .py(8.0)
-        .gap(4.0);
+    let mut section = col().w_full().gap(8.0).child(header);
 
-    for path in &s.edgetx_files {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let matches = parse_model_name(&name).is_some();
-        let path_to_remove = path.clone();
-        // Keyed by file name: dropping or removing a file shifts the rest of
-        // the list, and unkeyed siblings would reassign identity.
-        list = list.child(
+    if !s.edgetx_scanning && new_count == 0 && !s.edgetx_include_already_imported {
+        let mut detail_parts = Vec::new();
+        if imported_count > 0 {
+            detail_parts.push(format!(
+                "{imported_count} log file{} already imported",
+                if imported_count == 1 { "" } else { "s" }
+            ));
+        }
+        if ignored_count > 0 {
+            detail_parts.push(format!("{ignored_count} from ignored models"));
+        }
+        if invalid_count > 0 {
+            detail_parts.push(format!("{invalid_count} non-EdgeTX"));
+        }
+        let body = if detail_parts.is_empty() {
+            "No new EdgeTX log files found in the selection.".to_owned()
+        } else {
+            format!("{}.", detail_parts.join(", "))
+        };
+        section = section.child(
+            alert(p, Some("Up to date, no new flights"), &body, false)
+                .key("edgetx-up-to-date"),
+        );
+    }
+
+    if !s.edgetx_scanning && imported_count > 0 {
+        let checked = s.edgetx_include_already_imported;
+        let box_fill = if checked { p.sky } else { p.background };
+        let box_border = if checked { p.sky } else { p.border };
+        let mark = if checked { "✓" } else { "" };
+        section = section.child(
             row()
-                .key(name.clone())
-                .w_full()
+                .key("edgetx-include-already-imported")
+                .w_fit()
                 .center_y()
                 .gap(8.0)
+                .py(2.0)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| s.toggle_edgetx_include_already_imported())
                 .child(
-                    text(name)
-                        .font(BODY)
-                        .color(if matches { p.foreground } else { p.muted_foreground })
-                        .grow(1.0),
+                    row()
+                        .w(16.0)
+                        .h(16.0)
+                        .center()
+                        .radius(4.0)
+                        .fill(box_fill)
+                        .border(1.0, box_border)
+                        .child(text(mark).font(BADGE).color(p.background)),
                 )
                 .child(
+                    text(format!(
+                        "Include already-imported files ({imported_count})"
+                    ))
+                    .font(CAPTION)
+                    .color(p.foreground),
+                ),
+        );
+    }
+
+    // Build displayed rows: new files first, then already-imported (only when
+    // the toggle is enabled), then ignored / invalid files. When everything is
+    // already imported and the toggle is off, skip the empty scroll box so the
+    // "Up to date, no new flights" notice stays clean.
+    if !s.edgetx_scanning {
+        let mut rows: Vec<(&Path, Option<(&'static str, BadgeTone)>, bool)> = Vec::new();
+        for path in &s.edgetx_scan.new_files {
+            rows.push((path.as_path(), None, true));
+        }
+        if s.edgetx_include_already_imported {
+            for (path, _) in &s.edgetx_scan.already_imported {
+                rows.push((path.as_path(), Some(("Imported", BadgeTone::Stopped)), false));
+            }
+        }
+        for (path, _) in &s.edgetx_scan.ignored_models {
+            rows.push((path.as_path(), Some(("Ignored", BadgeTone::Warning)), false));
+        }
+        for path in &s.edgetx_scan.invalid_names {
+            rows.push((path.as_path(), Some(("Invalid", BadgeTone::Stopped)), false));
+        }
+
+        if !rows.is_empty() {
+            let mut list = col()
+                .key("edgetx-rows-scroll")
+                .w_full()
+                .max_h(224.0)
+                .scroll(rune::ScrollSpec::default())
+                .radius(theme::RADIUS_CONTROL)
+                .border(1.0, p.border)
+                .px(8.0)
+                .py(8.0)
+                .gap(4.0);
+
+            for (path, tag, primary) in rows {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let path_to_remove = path.to_path_buf();
+                let mut row_el = row()
+                    .key(name.clone())
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(name)
+                            .font(BODY)
+                            .color(if primary { p.foreground } else { p.muted_foreground })
+                            .grow(1.0)
+                            .min_w(0.0),
+                    );
+                if let Some((tag_label, tone)) = tag {
+                    row_el = row_el.child(badge(p, tag_label, tone));
+                }
+                row_el = row_el.child(
                     text("×")
                         .font(BODY)
                         .color(p.muted_foreground)
                         .cursor(Cursor::Pointer)
                         .hover_fill(p.row_hover)
                         .on_press(move |s: &mut State| s.remove_edgetx_file(&path_to_remove)),
-                ),
-        );
+                );
+                list = list.child(row_el);
+            }
+            section = section.child(list);
+        }
     }
 
-    col().w_full().gap(4.0).child(header).child(list)
+    section
 }
 
 // ---------------------------------------------------------------------------

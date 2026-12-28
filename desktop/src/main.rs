@@ -27,6 +27,14 @@ fn main() {
             if let Err(err) = db::imports::mark_stale_running_stopped(&mut conn) {
                 eprintln!("HeliLog: cannot sweep stale imports: {err}");
             }
+            // One-time backfill of `edgetx:file:<name>:<size>` metadata keys for
+            // pre-existing EdgeTX imports so USB pre-filtering works immediately.
+            if let Err(err) = helilog_desktop::import::service::backfill_edgetx_file_metadata(
+                &config,
+                &mut conn,
+            ) {
+                eprintln!("HeliLog: cannot backfill EdgeTX file metadata: {err}");
+            }
         }
         Err(err) => eprintln!("HeliLog: database setup failed: {err}"),
     }
@@ -51,6 +59,10 @@ fn main() {
         s.import_action.set_waker(waker.clone());
         s.import_delete.set_waker(waker.clone());
         s.import_history_latest.set_waker(waker.clone());
+        s.import_rules_latest.set_waker(waker.clone());
+        s.import_rule_remove_latest.set_waker(waker.clone());
+        s.edgetx_scan_latest.set_waker(waker.clone());
+        s.device_scans_latest.set_waker(waker.clone());
         s.set_waker(waker);
         s.start_device_watcher();
     });
