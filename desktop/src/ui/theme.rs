@@ -156,7 +156,8 @@ impl ThemeSpec {
         let (bg, card, border, fg, muted_fg, row_hover, danger) = neutral_tokens(self.mode);
 
         let primary_fg = contrasting_foreground(self.primary);
-        let primary_text = derive_surface_accent(self.primary, card, is_light, 4.8);
+        let text_seed = light_text_accent_seed(self.primary, self.secondary, is_light);
+        let primary_text = derive_surface_accent(text_seed, card, is_light, 4.8);
         let secondary = derive_surface_accent(self.secondary, card, is_light, 4.6);
         let button_hover = derive_hover_accent(secondary, card, fg, is_light);
 
@@ -191,12 +192,12 @@ const fn neutral_tokens(mode: ThemeMode) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) 
             Rgb::new(0xe8, 0x00, 0x3a), // danger
         ),
         ThemeMode::Light => (
-            Rgb::new(0xf2, 0xf3, 0xf6), // background
-            Rgb::new(0xff, 0xff, 0xff), // card
-            Rgb::new(0xdc, 0xdf, 0xe6), // border
+            Rgb::new(0xff, 0xff, 0xff), // background (crisp pure white, lighter than cards)
+            Rgb::new(0xf4, 0xf6, 0xf8), // card (soft matte light gray surface)
+            Rgb::new(0xe1, 0xe5, 0xec), // border
             Rgb::new(0x11, 0x13, 0x18), // foreground
-            Rgb::new(0x5c, 0x65, 0x72), // muted_foreground
-            Rgb::new(0xf4, 0xf5, 0xf8), // row_hover
+            Rgb::new(0x5a, 0x63, 0x70), // muted_foreground
+            Rgb::new(0xea, 0xee, 0xf3), // row_hover
             Rgb::new(0xd6, 0x00, 0x36), // danger
         ),
     }
@@ -257,7 +258,8 @@ impl Palette {
     /// Tinted card surface for the Dashboard's active daily streak KPI card.
     pub fn streak_active_bg(&self) -> Color {
         let (_, card, ..) = neutral_tokens(self.spec.mode);
-        card.blend(self.spec.primary, if self.is_light() { 0.08 } else { 0.07 })
+        let tint_seed = light_text_accent_seed(self.spec.primary, self.spec.secondary, self.is_light());
+        card.blend(tint_seed, if self.is_light() { 0.10 } else { 0.07 })
             .to_color()
     }
 
@@ -265,14 +267,21 @@ impl Palette {
     pub fn heatmap_levels(&self) -> [Color; 5] {
         let (bg, card, ..) = neutral_tokens(self.spec.mode);
         let is_light = self.is_light();
-        let primary_text = derive_surface_accent(self.spec.primary, card, is_light, 4.8);
+        let ramp_seed = light_text_accent_seed(self.spec.primary, self.spec.secondary, is_light);
+        let ramp_deep = derive_surface_accent(ramp_seed, card, is_light, 4.8);
         if is_light {
+            let empty = Rgb::new(0xe2, 0xe6, 0xed);
+            let peak = if ramp_seed.contrast_ratio(ramp_deep) < 1.35 {
+                ramp_deep.blend(Rgb::new(0x00, 0x00, 0x00), 0.24)
+            } else {
+                ramp_deep
+            };
             [
-                Rgb::new(0xe7, 0xeb, 0xef).to_color(),
-                card.blend(self.spec.primary, 0.28).to_color(),
-                card.blend(self.spec.primary, 0.58).to_color(),
-                self.spec.primary.blend(primary_text, 0.45).to_color(),
-                primary_text.to_color(),
+                empty.to_color(),
+                card.blend(ramp_seed, 0.28).to_color(),
+                card.blend(ramp_seed, 0.64).to_color(),
+                ramp_seed.blend(peak, 0.20).to_color(),
+                peak.to_color(),
             ]
         } else {
             [
@@ -303,6 +312,21 @@ impl Palette {
     }
 }
 
+/// Choose which seed drives light-surface text, streak tint, and heatmap intensity.
+/// When a light theme has an ultra-bright neon `primary` (like Logo 700 `#c4fa00`) that
+/// would muddy if darkened for white cards, promote a chromatic `secondary` (like Mikado
+/// sky blue `#29a8e0`) for readable text & heatmap while keeping `primary` for punchy
+/// filled buttons and accent bars.
+fn light_text_accent_seed(primary: Rgb, secondary: Rgb, is_light: bool) -> Rgb {
+    if is_light && primary.relative_luminance() > 0.55 {
+        let (_, sec_s, _) = secondary.to_hsl();
+        if sec_s > 0.25 && secondary.relative_luminance() < primary.relative_luminance() {
+            return secondary;
+        }
+    }
+    primary
+}
+
 /// Pick crisp carbon ink or pure white for maximum legibility on `fill`.
 fn contrasting_foreground(fill: Rgb) -> Rgb {
     let dark = Rgb::new(0x10, 0x11, 0x14);
@@ -323,7 +347,7 @@ fn derive_surface_accent(seed: Rgb, surface: Rgb, is_light: bool, min_ratio: f64
     if seed.contrast_ratio(surface) >= min_ratio {
         return seed;
     }
-    let (h, s, l) = seed.to_hsl();
+    let (mut h, s, l) = seed.to_hsl();
 
     if s < 0.08 {
         return if is_light {
@@ -331,6 +355,12 @@ fn derive_surface_accent(seed: Rgb, surface: Rgb, is_light: bool, min_ratio: f64
         } else {
             Rgb::new(0xf0, 0xf2, 0xf6)
         };
+    }
+
+    // Darkening bright yellow-chartreuse (`60°..90°`) straight down in HSL turns muddy olive;
+    // nudging hue slightly toward crisp racing lime keeps it fresh and vibrant on light cards.
+    if is_light && (60.0..=90.0).contains(&h) && s > 0.6 {
+        h += 14.0;
     }
 
     let (mut lo, mut hi) = if is_light { (0.04, l) } else { (l, 0.96) };
