@@ -23,11 +23,11 @@ use crate::ui::model_detail::{
 };
 use crate::ui::nav::top_nav;
 use crate::ui::notifications::notification_rail;
-use crate::ui::palette;
+use crate::ui::settings::settings_screen;
 use crate::ui::theme::{self, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = palette();
+    let p = s.active_palette();
     let [top, _, bottom, _] = cx.safe_area();
 
     let mut root = col()
@@ -35,7 +35,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.background)
         .pt(top)
-        .child(top_nav(&p).key("top-nav"))
+        .child(top_nav(&p, s.route).key("top-nav"))
         .child(el().w_full().h(1.0).fill(p.border).key("nav-sep"));
 
     if let Some(rail) = notification_rail(s, &p) {
@@ -96,6 +96,7 @@ fn screen(s: &State, p: &Palette) -> El {
         Route::FlightDetail(id) => flight_detail_screen(s, p).key(format!("screen-flight-{id}")),
         Route::ModelDetail(id) => model_detail_screen(s, p).key(format!("screen-model-{id}")),
         Route::Import => import_screen(s, p).key("screen-import"),
+        Route::Settings => settings_screen(s, p).key("screen-settings"),
         _ => placeholder(s, p).key("screen-placeholder"),
     }
 }

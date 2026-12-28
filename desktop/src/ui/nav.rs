@@ -8,7 +8,7 @@ use crate::state::Route;
 use super::theme::{BODY_MEDIUM, LOGO, Palette};
 
 /// The nav bar without its bottom border; callers stack a hairline under it.
-pub fn top_nav(p: &Palette) -> El {
+pub fn top_nav(p: &Palette, active: Route) -> El {
     row()
         .w_full()
         .h(50.0)
@@ -18,8 +18,9 @@ pub fn top_nav(p: &Palette) -> El {
         .fill(p.card)
         .child(
             text("HeliLog")
+                .key("nav-logo")
                 .font(LOGO)
-                .color(p.neon)
+                .color(p.neon_text)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut crate::state::State| {
                     s.navigate_top_level(Route::Dashboard)
@@ -29,16 +30,18 @@ pub fn top_nav(p: &Palette) -> El {
             row()
                 .gap(24.0)
                 .children([Route::Batteries, Route::Settings].into_iter().map(|target| {
-                    nav_link(p, target)
+                    nav_link(p, target, active == target)
                 })),
         )
 }
 
-/// A right-side nav link: `text-sm font-medium text-muted-foreground`.
-fn nav_link(p: &Palette, target: Route) -> El {
+/// A right-side nav link: `text-sm font-medium text-muted-foreground` (highlighted
+/// in `foreground` when active).
+fn nav_link(p: &Palette, target: Route, active: bool) -> El {
     text(target.title())
+        .key(format!("nav-{}", target.title().to_lowercase()))
         .font(BODY_MEDIUM)
-        .color(p.muted_foreground)
+        .color(if active { p.foreground } else { p.muted_foreground })
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut crate::state::State| s.navigate_top_level(target))
 }

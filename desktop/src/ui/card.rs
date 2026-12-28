@@ -1,7 +1,7 @@
 //! Card primitives mirroring `apps/frontend/src/components/ui/card.tsx` and the
 //! dashboard's card compositions (stat cards, titled list cards, ranked rows).
 
-use rune::{Align, Color, El, TextStyle, col, el, row, spacer, text};
+use rune::{Align, El, TextStyle, col, el, row, spacer, text};
 
 use super::theme::{
     self, BODY_MEDIUM, CAPTION, Palette, SECTION, STAT_VALUE,
@@ -11,10 +11,6 @@ use super::theme::{
 const STREAK_VALUE: TextStyle = TextStyle::new(24.0, 900.0).features("'tnum' 1");
 /// Compact uppercase badge inside the streak card header (`BEST 8D`).
 const STREAK_BADGE: TextStyle = TextStyle::new(11.0, 600.0).tracking(0.8).features("'tnum' 1");
-/// Subtle neon-tinted dark charcoal card surface when a daily streak is active.
-fn streak_active_bg() -> Color {
-    Color::srgb_u8(0x1a, 0x1e, 0x11)
-}
 
 /// A web `Card`: `rounded-lg border bg-card overflow-hidden`, optionally with the
 /// 3px `bg-secondary` accent bar on top (`<Card accent>`).
@@ -57,10 +53,10 @@ pub fn stat_card(p: &Palette, label: &str, value: &str) -> El {
 /// bold current-streak readout.
 pub fn streak_stat_card(p: &Palette, current_days: i64, best_days: i64) -> El {
     let active = current_days > 0;
-    let bg = if active { streak_active_bg() } else { p.card };
-    let border = if active { p.neon.alpha(0.38) } else { p.border };
-    let label_color = if active { p.neon } else { p.muted_foreground };
-    let value_color = if active { p.neon } else { p.foreground };
+    let bg = if active { p.streak_active_bg } else { p.card };
+    let border = if active { p.neon_text.alpha(0.38) } else { p.border };
+    let label_color = if active { p.neon_text } else { p.muted_foreground };
+    let value_color = if active { p.neon_text } else { p.foreground };
 
     let best_badge = row()
         .h(20.0)

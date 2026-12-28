@@ -89,7 +89,7 @@ pub fn cover_hero_banner(
     bottom_right: Option<El>,
 ) -> El {
     if let Some(img) = cover {
-        let bg_color = p.background;
+        let bg_color = p.photo_scrim;
         let scrim = canvas_with(move |size, _| build_bottom_scrim(size, bg_color))
             .w_full()
             .h_full()
@@ -120,12 +120,12 @@ pub fn cover_hero_banner(
             .h(HERO_BANNER_HEIGHT)
             .radius(theme::RADIUS_CARD)
             .clip_rounded(theme::RADIUS_CARD)
-            .fill(p.background)
+            .fill(p.photo_scrim)
             .border(1.0, p.border)
             .child(
                 el().w_full()
                     .h_full()
-                    .fill(p.background)
+                    .fill(p.photo_scrim)
                     .pixels_fit(img.pixels(), SurfaceFit::Fill),
             )
             .child(scrim)
@@ -178,20 +178,36 @@ fn build_bottom_scrim(size: [f32; 2], dark: Color) -> Shape {
     shape
 }
 
-/// Translucent dark pill overlaid on the hero banner (or compact header) for linked
-/// entities (`Logo 700`, battery) and metadata (`12S`, `3 photos`).
-pub fn banner_pill(p: &Palette, label: String, fg: Color, clickable: bool) -> El {
+/// Translucent pill overlaid on the hero banner (or crisp bordered pill on a compact
+/// no-photo header) for linked entities (`Logo 700`, battery) and metadata (`12S`, `3 photos`).
+pub fn banner_pill(
+    p: &Palette,
+    label: String,
+    fg: Color,
+    over_photo: bool,
+    clickable: bool,
+) -> El {
+    let (fill, border, hover_fill, hover_border) = if over_photo {
+        (
+            p.photo_pill_bg,
+            p.photo_border,
+            p.photo_pill_hover_bg,
+            p.photo_sky,
+        )
+    } else {
+        (p.background, p.border, p.row_hover, p.sky)
+    };
     let pill = row()
         .h(28.0)
         .px(10.0)
         .center_y()
         .radius(theme::RADIUS_CONTROL)
-        .fill(p.background.alpha(0.76))
-        .border(1.0, Color::srgb_u8(0xff, 0xff, 0xff).alpha(0.16))
+        .fill(fill)
+        .border(1.0, border)
         .child(text(label).font(PILL_TEXT).color(fg));
     if clickable {
-        pill.hover_border(p.sky)
-            .hover_fill(p.background.alpha(0.92))
+        pill.hover_border(hover_border)
+            .hover_fill(hover_fill)
             .cursor(Cursor::Pointer)
     } else {
         pill
@@ -295,7 +311,7 @@ pub fn settings_drawer_overlay(
         .key(backdrop_key)
         .w_full()
         .h_full()
-        .fill(p.background.alpha(0.68))
+        .fill(p.drawer_scrim)
         .absolute(0.0, 0.0)
         .on_press(on_close)
         .child(spacer())

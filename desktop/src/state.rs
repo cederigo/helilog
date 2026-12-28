@@ -62,6 +62,7 @@ use crate::notifications::{
     ActiveImport, BannerAction, BannerActionStyle, BannerTone, DetectedDevicePrompt,
     NotificationAction, NotificationBanner, NotificationStore, ProjectionInput, project_banners,
 };
+use crate::ui::theme::{self, Palette};
 
 /// Top-level screens of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -405,6 +406,8 @@ pub struct State {
     /// Multi-step back-navigation stack (mirrors React Router's `navigate(-1)`).
     nav_history: Vec<Route>,
     pub config: Config,
+    /// Non-fatal error from persisting a theme change to `config.toml`.
+    pub theme_save_error: Option<String>,
     pub dashboard: DashboardLoad,
     pub dashboard_activity: DashboardActivityState,
     pub dashboard_day_flights: DayFlightsLoad,
@@ -630,6 +633,7 @@ impl State {
             route_return: Route::Dashboard,
             nav_history: Vec::new(),
             config,
+            theme_save_error: None,
             dashboard: DashboardLoad::default(),
             dashboard_activity: DashboardActivityState::default(),
             dashboard_day_flights: DayFlightsLoad::default(),
@@ -739,6 +743,26 @@ impl State {
             notifications: NotificationStore::default(),
             device_event_queue: Arc::new(Mutex::new(Vec::new())),
             device_watcher: None,
+        }
+    }
+
+    /// Canonical ID of the currently active built-in theme.
+    pub fn active_theme_id(&self) -> &'static str {
+        theme::normalize_theme_id(&self.config.theme)
+    }
+
+    /// Resolve the active [`Palette`] for rendering the current frame.
+    pub fn active_palette(&self) -> Palette {
+        theme::palette_for_id(&self.config.theme)
+    }
+
+    /// Switch the active theme immediately and persist the choice to `config.toml`.
+    pub fn set_theme(&mut self, theme_id: &str) {
+        let canonical = theme::normalize_theme_id(theme_id);
+        self.config.theme = canonical.to_owned();
+        match self.config.save() {
+            Ok(()) => self.theme_save_error = None,
+            Err(err) => self.theme_save_error = Some(err.to_string()),
         }
     }
 
@@ -3975,5 +3999,31 @@ mod tests {
         assert!(s.apply_flight_reassign((7, Ok(()))));
         assert!(!s.flight_reassign_busy);
         assert_eq!(s.flight_reassign_error, None);
+    }
+
+    #[test]
+    fn set_theme_updates_active_palette_and_persists_to_config() {
+        use crate::config::Config;
+        use crate::ui::theme;
+
+        let (_db, mut s) = state_on("theme-selection");
+        assert_eq!(s.active_theme_id(), theme::DEFAULT_THEME_ID);
+        assert!(!s.active_palette().is_light);
+
+        s.set_theme(theme::THEME_GOOSKY_LIGHT_ID);
+        assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_LIGHT_ID);
+        assert!(s.active_palette().is_light);
+        assert_eq!(s.theme_save_error, None);
+
+        let reloaded = Config::load_from(s.config.data_dir.clone());
+        assert_eq!(reloaded.theme, theme::THEME_GOOSKY_LIGHT_ID);
+
+        s.set_theme(theme::THEME_GOOSKY_DARK_ID);
+        assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_DARK_ID);
+        assert!(!s.active_palette().is_light);
+
+        s.set_theme(theme::THEME_LOGO_700_LIGHT_ID);
+        assert_eq!(s.active_theme_id(), theme::THEME_LOGO_700_LIGHT_ID);
+        assert!(s.active_palette().is_light);
     }
 }

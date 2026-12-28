@@ -112,17 +112,17 @@ fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
         None => "No flights logged yet".to_owned(),
     };
 
-    let sub_color = if has_cover {
-        p.foreground.alpha(0.82)
+    let (title_color, sub_color) = if has_cover {
+        (p.photo_foreground, p.photo_foreground.alpha(0.82))
     } else {
-        p.muted_foreground
+        (p.foreground, p.muted_foreground)
     };
 
     let bottom_left = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(4.0)
-        .child(text(&model.name).font(HERO_TITLE).color(p.foreground))
+        .child(text(&model.name).font(HERO_TITLE).color(title_color))
         .child(text(subtitle).font(CAPTION).color(sub_color));
 
     let bottom_right = hero_photo_controls(s, data, p);
@@ -175,12 +175,13 @@ fn hero_banner(s: &State, data: &ModelDetailData, p: &Palette) -> El {
 
 fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     let count = data.photos.len();
+    let has_cover = data.cover_image.is_some();
     if count == 0 {
         if s.model_photo_busy {
-            return banner_pill(p, "Uploading…".to_owned(), p.muted_foreground, false)
+            return banner_pill(p, "Uploading…".to_owned(), p.muted_foreground, has_cover, false)
                 .key("model-hero-add-photo");
         }
-        return banner_pill(p, "+ Add cover photo".to_owned(), p.sky, true)
+        return banner_pill(p, "+ Add cover photo".to_owned(), p.sky, has_cover, true)
             .key("model-hero-add-photo")
             .on_press(|_s: &mut State, tx: &mut Tx| open_photo_picker(tx));
     }
@@ -194,8 +195,10 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
             let photo_id = item.photo.id;
             let border_color = if idx == 0 {
                 p.neon
+            } else if has_cover {
+                p.photo_border
             } else {
-                Color::srgb_u8(0xff, 0xff, 0xff).alpha(0.26)
+                p.border
             };
             let thumb: El = if let Some(img) = &item.image {
                 el().key(format!("model-hero-thumb-{photo_id}"))
@@ -205,7 +208,7 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
                     .clip_rounded(theme::RADIUS_CONTROL)
                     .fill(p.background)
                     .border(1.5, border_color)
-                    .hover_border(p.sky)
+                    .hover_border(if has_cover { p.photo_sky } else { p.sky })
                     .pixels_fit(img.pixels(), SurfaceFit::Fill)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| s.open_photo_lightbox(photo_id))
@@ -227,8 +230,13 @@ fn hero_photo_controls(s: &State, data: &ModelDetailData, p: &Palette) -> El {
     } else {
         format!("{count} photos")
     };
+    let count_fg = if has_cover {
+        p.photo_foreground
+    } else {
+        p.foreground
+    };
     strip.child(
-        banner_pill(p, pill_label, p.foreground, true)
+        banner_pill(p, pill_label, count_fg, has_cover, true)
             .key("model-hero-photo-count")
             .on_press(move |s: &mut State| s.open_photo_lightbox(first_id)),
     )
@@ -567,7 +575,7 @@ fn drawer_photo_tile(s: &State, item: &ModelPhotoItem, is_cover: bool, p: &Palet
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.neon)
                 .absolute(6.0, 6.0)
-                .child(text("COVER").font(COVER_BADGE).color(p.primary_foreground)),
+                .child(text("COVER").font(COVER_BADGE).color(p.neon_foreground)),
         );
     }
 
@@ -1117,7 +1125,7 @@ fn checkbox_row(
                 .radius(4.0)
                 .fill(box_fill)
                 .border(1.0, box_border)
-                .child(text(mark).font(CAPTION_BOLD).color(p.background)),
+                .child(text(mark).font(CAPTION_BOLD).color(p.sky_foreground)),
         )
         .child(
             text(label)
@@ -1247,8 +1255,8 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
                 .py(2.0)
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.neon.alpha(0.16))
-                .border(1.0, p.neon.alpha(0.45))
-                .child(text("COVER").font(COVER_BADGE).color(p.neon)),
+                .border(1.0, p.neon_text.alpha(0.45))
+                .child(text("COVER").font(COVER_BADGE).color(p.neon_text)),
         );
     }
 
@@ -1347,7 +1355,7 @@ pub fn model_photo_lightbox_overlay(s: &State, p: &Palette) -> Option<El> {
             .w_full()
             .h_full()
             .center()
-            .fill(p.background.alpha(0.86))
+            .fill(p.lightbox_scrim)
             .absolute(0.0, 0.0)
             .on_press(|s: &mut State| s.close_photo_lightbox())
             .child(modal),

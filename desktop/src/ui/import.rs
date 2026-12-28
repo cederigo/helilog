@@ -484,7 +484,7 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .key(format!("warning-{import_id}-{i}"))
                 .w_full()
                 .gap(8.0)
-                .child(text("•").font(CAPTION).color(p.neon))
+                .child(text("•").font(CAPTION).color(p.neon_text))
                 .child(
                     text(warning.clone())
                         .font(CAPTION)
@@ -508,8 +508,8 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .gap(6.0)
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.background)
-                .border(1.0, p.neon.alpha(0.35))
-                .child(text("WARNINGS").font(SECTION).color(p.neon))
+                .border(1.0, p.neon_text.alpha(0.35))
+                .child(text("WARNINGS").font(SECTION).color(p.neon_text))
                 .child(items),
         )
 }
@@ -574,7 +574,7 @@ fn history_actions(
         let label = format!("{} {arrow}", warnings_label(warning_count));
         actions = actions.child(
             badge(p, &label, BadgeTone::Warning)
-                .hover_border(p.neon)
+                .hover_border(p.neon_text)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.toggle_warnings(id))
                 .key(format!("actions-warnings-{id}")),
@@ -694,7 +694,7 @@ fn badge(p: &Palette, label: &str, tone: BadgeTone) -> El {
         BadgeTone::Running => (p.sky, p.sky),
         BadgeTone::Error => (p.punch.alpha(0.5), p.punch),
         BadgeTone::Stopped => (p.border, p.muted_foreground),
-        BadgeTone::Warning => (p.neon.alpha(0.5), p.neon),
+        BadgeTone::Warning => (p.neon_text.alpha(0.5), p.neon_text),
     };
     row()
         .w_fit()

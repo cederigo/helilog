@@ -17,6 +17,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::theme;
+
 /// Environment variable that overrides the entire desktop data directory
 /// (`config.toml`, `helilog.db`, and `imports/`).
 pub const DATA_DIR_ENV: &str = "HELILOG_DATA_DIR";
@@ -30,6 +32,9 @@ pub struct Config {
     /// Local SQLite database the desktop reads and owns (schema migrations run at
     /// startup). Defaults to `<data_dir>/helilog.db`.
     pub db_path: PathBuf,
+    /// Active UI theme identifier (see [`crate::ui::theme::BUILTIN_THEMES`]).
+    /// Defaults to `"logo-700-dark"`.
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -42,7 +47,11 @@ impl Config {
     /// Build a default config rooted at `data_dir` (no disk read).
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
         let db_path = data_dir.join("helilog.db");
-        Self { data_dir, db_path }
+        Self {
+            data_dir,
+            db_path,
+            theme: theme::DEFAULT_THEME_ID.to_owned(),
+        }
     }
 
     /// Path to `config.toml` inside this config's `data_dir`.
@@ -80,10 +89,10 @@ impl Config {
         if cfg.db_path.as_os_str().is_empty() {
             cfg.db_path = cfg.data_dir.join("helilog.db");
         }
+        cfg.theme = theme::normalize_theme_id(&cfg.theme).to_owned();
         cfg
     }
 
-    #[allow(dead_code)] // Used once Settings UI persists config overrides.
     pub fn save(&self) -> std::io::Result<()> {
         let path = self.config_path();
         if let Some(parent) = path.parent() {
@@ -151,6 +160,27 @@ mod tests {
         assert_eq!(cfg.data_dir, dir);
         assert_eq!(cfg.db_path, custom_db);
         assert_eq!(cfg.imports_dir(), dir.join("imports"));
+        assert_eq!(cfg.theme, theme::DEFAULT_THEME_ID);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_and_reload_persists_theme_selection() {
+        let dir = std::env::temp_dir().join(format!(
+            "helilog-cfg-theme-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut cfg = Config::for_data_dir(dir.clone());
+        cfg.theme = theme::THEME_GOOSKY_LIGHT_ID.to_owned();
+        cfg.save().expect("save config");
+
+        let reloaded = Config::load_from(dir.clone());
+        assert_eq!(reloaded.theme, theme::THEME_GOOSKY_LIGHT_ID);
+        assert_eq!(reloaded.db_path, dir.join("helilog.db"));
 
         let _ = fs::remove_dir_all(&dir);
     }

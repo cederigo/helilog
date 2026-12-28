@@ -89,10 +89,15 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
     let flight = &data.flight;
     let has_cover = data.cover_image.is_some();
 
-    let date_color = if has_cover {
-        p.foreground.alpha(0.82)
+    let (title_color, date_color, pill_link_color, pill_fg) = if has_cover {
+        (
+            p.photo_foreground,
+            p.photo_foreground.alpha(0.82),
+            p.photo_sky,
+            p.photo_foreground,
+        )
     } else {
-        p.muted_foreground
+        (p.foreground, p.muted_foreground, p.sky, p.foreground)
     };
 
     let bottom_left = col()
@@ -103,7 +108,7 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
             text(format!("Flight #{}", data.flight_number))
                 .key("flight-hero-title")
                 .font(HERO_TITLE)
-                .color(p.foreground),
+                .color(title_color),
         )
         .child(
             text(format::flight_banner_timestamp(flight.date))
@@ -120,14 +125,14 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
     let model_id = flight.model_id;
 
     let mut pills = row().center_y().gap(8.0).child(
-        banner_pill(p, model_name, p.sky, true)
+        banner_pill(p, model_name, pill_link_color, has_cover, true)
             .key("flight-model-link")
             .on_press(move |s: &mut State| s.open_model_detail(model_id)),
     );
 
     if let Some(cells) = flight.cells_detected {
         pills = pills.child(
-            banner_pill(p, format::cells(Some(cells)), p.foreground, false)
+            banner_pill(p, format::cells(Some(cells)), pill_fg, has_cover, false)
                 .key("flight-cells-pill"),
         );
     }
@@ -135,7 +140,7 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
     if let Some(bat) = &flight.battery {
         let label = format!("{} ({} mAh)", bat.name, bat.capacity);
         pills = pills.child(
-            banner_pill(p, label, p.sky, true)
+            banner_pill(p, label, pill_link_color, has_cover, true)
                 .key("flight-battery-link")
                 .on_press(|s: &mut State| s.route = Route::Batteries),
         );

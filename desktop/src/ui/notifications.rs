@@ -227,9 +227,9 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
 fn tone_colors(p: &Palette, tone: BannerTone) -> (Color, Color) {
     match tone {
         BannerTone::Progress => (p.sky, p.sky.alpha(0.08)),
-        BannerTone::Action => (p.neon, p.neon.alpha(0.07)),
-        BannerTone::Success => (p.neon, p.neon.alpha(0.06)),
-        BannerTone::Warning => (p.neon, p.neon.alpha(0.08)),
+        BannerTone::Action => (p.neon_text, p.neon.alpha(0.08)),
+        BannerTone::Success => (p.neon_text, p.neon.alpha(0.07)),
+        BannerTone::Warning => (p.neon_text, p.neon.alpha(0.09)),
         BannerTone::Error => (p.punch, p.punch.alpha(0.10)),
     }
 }

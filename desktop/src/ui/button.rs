@@ -28,7 +28,7 @@ pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
         Variant::Primary => (p.primary, p.primary_foreground, p.primary_hover, None),
         Variant::Outline => (p.background, p.foreground, p.accent, Some(p.border)),
         Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground, p.accent, None),
-        Variant::Danger => (p.punch, p.foreground, p.punch.alpha(0.85), None),
+        Variant::Danger => (p.punch, p.danger_foreground, p.punch.alpha(0.85), None),
         Variant::OutlineDanger => (
             p.background,
             p.punch,
@@ -58,7 +58,7 @@ pub fn disabled_button(p: &Palette, label: &str, variant: Variant) -> El {
         Variant::Primary => (p.primary.alpha(0.5), p.primary_foreground.alpha(0.5), None),
         Variant::Outline => (p.background, p.foreground.alpha(0.5), Some(p.border)),
         Variant::Ghost => (rune::Color::TRANSPARENT, p.foreground.alpha(0.5), None),
-        Variant::Danger => (p.punch.alpha(0.45), p.foreground.alpha(0.5), None),
+        Variant::Danger => (p.punch.alpha(0.45), p.danger_foreground.alpha(0.65), None),
         Variant::OutlineDanger => (
             p.background,
             p.punch.alpha(0.45),

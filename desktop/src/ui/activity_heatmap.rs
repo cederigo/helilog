@@ -35,26 +35,8 @@ const CAPTION_NUM: TextStyle = CAPTION.features("'tnum' 1");
 const SUMMARY_NUM: TextStyle = BODY_MEDIUM.features("'tnum' 1");
 const TOOLTIP_TITLE: TextStyle = TextStyle::new(12.0, 600.0);
 
-/// 5-level Brand Neon color scale (`0` = empty, `1..=4` = quartile intensity).
-const HEATMAP_LEVEL_RGB: [[u8; 3]; 5] = [
-    [0x20, 0x22, 0x26],
-    [0x32, 0x44, 0x08],
-    [0x5a, 0x7c, 0x07],
-    [0x8f, 0xbe, 0x04],
-    [0xc4, 0xfa, 0x00],
-];
-
-fn heatmap_color(level: usize) -> Color {
-    let [r, g, b] = HEATMAP_LEVEL_RGB[level.min(HEATMAP_LEVEL_RGB.len() - 1)];
-    Color::srgb_u8(r, g, b)
-}
-
-fn pill_active_bg() -> Color {
-    Color::srgb_u8(0x23, 0x26, 0x2b)
-}
-
-fn pill_active_border() -> Color {
-    Color::srgb_u8(0x49, 0x52, 0x60)
+fn heatmap_color(levels: &[Color; 5], level: usize) -> Color {
+    levels[level.min(levels.len() - 1)]
 }
 
 /// One cell in the Monday-aligned calendar-year heatmap grid.
@@ -222,6 +204,7 @@ pub fn activity_heatmap_card(
     let click_grid = Arc::clone(&grid);
     let hover_date = ui.hover_date;
     let selected_date = ui.selected_date;
+    let heatmap_levels = p.heatmap_levels;
     let ring_color = p.foreground;
     let hover_ring_color = p.foreground.alpha(0.75);
 
@@ -230,6 +213,7 @@ pub fn activity_heatmap_card(
             &canvas_grid,
             hover_date,
             selected_date,
+            heatmap_levels,
             ring_color,
             hover_ring_color,
         )
@@ -349,8 +333,8 @@ fn year_pills(p: &Palette, available_years: &[i32], active_year: i32, offset: us
             .px(10.0)
             .py(4.0)
             .radius(theme::RADIUS_CONTROL)
-            .fill(if is_active { pill_active_bg() } else { p.background })
-            .border(1.0, if is_active { pill_active_border() } else { p.border })
+            .fill(if is_active { p.pill_active_bg } else { p.background })
+            .border(1.0, if is_active { p.pill_active_border } else { p.border })
             .cursor(Cursor::Pointer)
             .child(
                 text(year.to_string())
@@ -407,12 +391,12 @@ fn legend(p: &Palette) -> El {
         .center_y()
         .gap(4.0)
         .child(text("Less").font(CAPTION).color(p.muted_foreground));
-    for idx in 0..HEATMAP_LEVEL_RGB.len() {
+    for (idx, &color) in p.heatmap_levels.iter().enumerate() {
         row_el = row_el.child(
             el().key(format!("legend-lvl-{idx}"))
                 .size(11.0, 11.0)
                 .radius(CELL_RADIUS)
-                .fill(heatmap_color(idx)),
+                .fill(color),
         );
     }
     row_el.child(text("More").font(CAPTION).color(p.muted_foreground))
@@ -470,7 +454,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
                 .child(
                     text(format!("{} {flights_word}", day.flight_count))
                         .font(TOOLTIP_TITLE)
-                        .color(p.neon),
+                        .color(p.neon_text),
                 )
                 .child(
                     text(format!("· {}", format::total_duration(day.total_duration)))
@@ -626,6 +610,7 @@ fn build_grid_shape(
     grid: &YearGrid,
     hover_date: Option<NaiveDate>,
     selected_date: Option<NaiveDate>,
+    heatmap_levels: [Color; 5],
     ring_color: Color,
     hover_ring_color: Color,
 ) -> Shape {
@@ -641,7 +626,7 @@ fn build_grid_shape(
                 continue;
             };
             let y = GRID_PAD + row as f32 * CELL_STEP;
-            let fill = heatmap_color(cell.level as usize);
+            let fill = heatmap_color(&heatmap_levels, cell.level as usize);
             let rect = [x, y, CELL_SIZE, CELL_SIZE];
             shape = shape.rounded_rect(rect, CELL_RADIUS, fill);
 

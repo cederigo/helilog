@@ -36,51 +36,59 @@ const TOOLTIP_TIME: TextStyle = TextStyle::new(12.0, 600.0).features("'tnum' 1")
 /// Metadata + extractor + formatter for one telemetry channel.
 struct SeriesSpec {
     name: &'static str,
-    rgb: [u8; 3],
+    dark_rgb: [u8; 3],
+    light_rgb: [u8; 3],
     extract: fn(&TelemetryPoint) -> f64,
     format_val: fn(&TelemetryPoint) -> String,
 }
 
 impl SeriesSpec {
-    fn color(&self) -> Color {
-        Color::srgb_u8(self.rgb[0], self.rgb[1], self.rgb[2])
+    fn color(&self, is_light: bool) -> Color {
+        let [r, g, b] = if is_light { self.light_rgb } else { self.dark_rgb };
+        Color::srgb_u8(r, g, b)
     }
 }
 
 const SERIES: [SeriesSpec; SERIES_COUNT] = [
     SeriesSpec {
         name: "Current (A)",
-        rgb: [0xf9, 0x73, 0x16],
+        dark_rgb: [0xf9, 0x73, 0x16],
+        light_rgb: [0xea, 0x58, 0x0c],
         extract: |p| p.current,
         format_val: |p| format!("{:.1} A", p.current),
     },
     SeriesSpec {
         name: "Headspeed (RPM)",
-        rgb: [0x22, 0xc5, 0x5e],
+        dark_rgb: [0x22, 0xc5, 0x5e],
+        light_rgb: [0x15, 0x80, 0x3d],
         extract: |p| p.headspeed as f64,
         format_val: |p| format!("{} rpm", format::grouped_int(p.headspeed)),
     },
     SeriesSpec {
         name: "Voltage (V)",
-        rgb: [0x3b, 0x82, 0xf6],
+        dark_rgb: [0x3b, 0x82, 0xf6],
+        light_rgb: [0x25, 0x63, 0xeb],
         extract: |p| p.voltage,
         format_val: |p| format!("{:.2} V", p.voltage),
     },
     SeriesSpec {
         name: "Temp (°C)",
-        rgb: [0xef, 0x44, 0x44],
+        dark_rgb: [0xef, 0x44, 0x44],
+        light_rgb: [0xdc, 0x26, 0x26],
         extract: |p| p.temp,
         format_val: |p| format!("{:.1} °C", p.temp),
     },
     SeriesSpec {
         name: "PWM (%)",
-        rgb: [0xa8, 0x55, 0xf7],
+        dark_rgb: [0xa8, 0x55, 0xf7],
+        light_rgb: [0x7e, 0x22, 0xce],
         extract: |p| p.pwm as f64,
         format_val: |p| format!("{} %", p.pwm),
     },
     SeriesSpec {
         name: "Charge Used (mAh)",
-        rgb: [0xea, 0xb3, 0x08],
+        dark_rgb: [0xea, 0xb3, 0x08],
+        light_rgb: [0xb4, 0x74, 0x00],
         extract: |p| p.charge_used,
         format_val: |p| format!("{} mAh", p.charge_used.round() as i64),
     },
@@ -194,7 +202,11 @@ fn legend_row(p: &Palette, chart: &TelemetryChartState) -> El {
 
     for (idx, spec) in SERIES.iter().enumerate() {
         let active = chart.visible[idx];
-        let swatch_color = if active { spec.color() } else { p.muted_foreground.alpha(0.35) };
+        let swatch_color = if active {
+            spec.color(p.is_light)
+        } else {
+            p.muted_foreground.alpha(0.35)
+        };
         let label_color = if active {
             p.muted_foreground
         } else {
@@ -222,6 +234,7 @@ fn plot_area(
 ) -> El {
     let plot_points = Arc::clone(points);
     let chart_copy = *chart;
+    let is_light = p.is_light;
     let grid_color = p.border.alpha(0.45);
     let axis_color = p.muted_foreground.alpha(0.6);
     let crosshair_color = p.muted_foreground.alpha(0.75);
@@ -238,6 +251,7 @@ fn plot_area(
             &plot_points,
             &chart_copy,
             size,
+            is_light,
             grid_color,
             axis_color,
             crosshair_color,
@@ -369,7 +383,7 @@ fn tooltip_box(p: &Palette, sample: &TelemetryPoint, chart: &TelemetryChartState
                 .w_full()
                 .center_y()
                 .gap(6.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(spec.color()))
+                .child(el().size(7.0, 7.0).radius(3.5).fill(spec.color(p.is_light)))
                 .child(text(spec.name).font(CAPTION).color(p.muted_foreground))
                 .child(spacer())
                 .child(
@@ -608,10 +622,12 @@ fn downsample_lttb(points: &[[f32; 2]], threshold: usize) -> Vec<[f32; 2]> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_plot_shape(
     points: &[TelemetryPoint],
     chart: &TelemetryChartState,
     size: [f32; 2],
+    is_light: bool,
     grid_color: Color,
     axis_color: Color,
     crosshair_color: Color,
@@ -685,9 +701,9 @@ fn build_plot_shape(
         }
         let drawn = downsample_lttb(&coords, max_pts);
         if drawn.len() >= 2 {
-            shape = shape.stroke(drawn, 1.6, spec.color());
+            shape = shape.stroke(drawn, 1.6, spec.color(is_light));
         } else if let Some(&[x, y]) = drawn.first() {
-            shape = shape.rounded_rect([x - 2.5, y - 2.5, 5.0, 5.0], 2.5, spec.color());
+            shape = shape.rounded_rect([x - 2.5, y - 2.5, 5.0, 5.0], 2.5, spec.color(is_light));
         }
     }
 
@@ -705,7 +721,7 @@ fn build_plot_shape(
             let hy = map_y(v, min_v, max_v, inner_top, inner_h);
             shape = shape
                 .rounded_rect([hx - 4.5, hy - 4.5, 9.0, 9.0], 4.5, dot_ring_color)
-                .rounded_rect([hx - 3.0, hy - 3.0, 6.0, 6.0], 3.0, spec.color());
+                .rounded_rect([hx - 3.0, hy - 3.0, 6.0, 6.0], 3.0, spec.color(is_light));
         }
     }
 
