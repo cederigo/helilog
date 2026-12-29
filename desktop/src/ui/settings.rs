@@ -6,6 +6,7 @@ use rune::{Cursor, El, TextStyle, col, el, row, spacer, text};
 
 use crate::state::State;
 use crate::ui::card;
+use crate::ui::logo::brand_logo;
 use crate::ui::table::hairline;
 use crate::ui::theme::{
     self, BODY, BODY_BOLD, BODY_MEDIUM, BUILTIN_THEMES, CAPTION, H1, Palette, SECTION, ThemePreset,
@@ -190,20 +191,64 @@ fn theme_card(p: &Palette, preset: ThemePreset, active: bool) -> El {
 
 /// Miniature HeliLog UI wireframe rendered using the candidate theme's own [`Palette`].
 fn theme_mini_preview(tp: &Palette, id: &str) -> El {
-    let mini_nav = row()
-        .w_full()
-        .h(22.0)
-        .px(10.0)
-        .center_y()
-        .justify_between()
-        .fill(tp.card)
-        .child(text("HELILOG").font(PREVIEW_LOGO).color(tp.primary_text))
+    let mini_sidebar = col()
+        .w(88.0)
+        .h_full()
+        .fill(tp.background)
         .child(
             row()
-                .gap(6.0)
+                .w_full()
+                .px(8.0)
+                .py(7.0)
                 .center_y()
-                .child(el().w(18.0).h(4.0).radius(2.0).fill(tp.muted_foreground.alpha(0.5)))
-                .child(el().w(18.0).h(4.0).radius(2.0).fill(tp.foreground.alpha(0.85))),
+                .gap(5.0)
+                .child(brand_logo(tp, 15.0))
+                .child(text("HELILOG").font(PREVIEW_LOGO).color(tp.primary_text)),
+        )
+        .child(el().w_full().h(1.0).fill(tp.border))
+        .child(
+            col()
+                .w_full()
+                .px(8.0)
+                .py(7.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(el().size(5.0, 5.0).radius(1.0).fill(tp.primary_text))
+                        .child(el().w(34.0).h(4.0).radius(2.0).fill(tp.foreground.alpha(0.85))),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(el().size(5.0, 5.0).radius(1.0).fill(tp.muted_foreground.alpha(0.5)))
+                        .child(el().w(28.0).h(4.0).radius(2.0).fill(tp.muted_foreground.alpha(0.45))),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(el().size(5.0, 5.0).radius(1.0).fill(tp.muted_foreground.alpha(0.5)))
+                        .child(el().w(24.0).h(4.0).radius(2.0).fill(tp.muted_foreground.alpha(0.45))),
+                ),
+        )
+        .child(spacer())
+        .child(
+            col()
+                .w_full()
+                .px(8.0)
+                .pb(7.0)
+                .child(
+                    row()
+                        .w_full()
+                        .h(16.0)
+                        .center()
+                        .radius(theme::RADIUS_CONTROL)
+                        .fill(tp.primary)
+                        .child(text("LOG").font(PREVIEW_BTN).color(tp.primary_foreground)),
+                ),
         );
 
     let stat_tile = col()
@@ -253,15 +298,6 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
     let swatches = row()
         .center_y()
         .gap(6.0)
-        .child(
-            row()
-                .h(18.0)
-                .px(8.0)
-                .center()
-                .radius(theme::RADIUS_CONTROL)
-                .fill(tp.primary)
-                .child(text("LOG").font(PREVIEW_BTN).color(tp.primary_foreground)),
-        )
         .child(el().size(10.0, 10.0).radius(5.0).fill(tp.secondary))
         .child(el().size(10.0, 10.0).radius(5.0).fill(tp.danger));
 
@@ -277,18 +313,20 @@ fn theme_mini_preview(tp: &Palette, id: &str) -> El {
         .child(heatmap_strip)
         .child(swatches);
 
-    col()
+    row()
         .key(format!("theme-preview-{id}"))
         .w_full()
+        .h(106.0)
         .fill(tp.background)
         .border(1.0, tp.border)
         .radius(theme::RADIUS_CONTROL)
         .clip_rounded(theme::RADIUS_CONTROL)
-        .child(mini_nav)
-        .child(el().w_full().h(1.0).fill(tp.border))
+        .child(mini_sidebar)
+        .child(el().w(1.0).h_full().fill(tp.border))
         .child(
             col()
-                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
                 .px(10.0)
                 .py(10.0)
                 .gap(8.0)

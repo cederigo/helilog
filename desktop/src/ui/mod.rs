@@ -10,6 +10,7 @@ pub mod flight_table;
 pub mod flights_list;
 pub mod import;
 pub mod input;
+pub mod logo;
 pub mod model_detail;
 pub mod nav;
 pub mod notifications;

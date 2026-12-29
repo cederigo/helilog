@@ -81,7 +81,7 @@ pub enum Route {
 impl Route {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Dashboard => "Dashboard",
+            Self::Dashboard => "Activity",
             Self::Flights => "Flights",
             Self::FlightDetail(_) => "Flight",
             Self::Models => "Models",
@@ -1034,14 +1034,16 @@ impl State {
 
     // -- Navigation helpers --------------------------------------------------
 
-    /// Navigate to a top-level route (from the top nav bar), clearing back history.
+    /// Navigate to a top-level route (from the sidebar), clearing back history.
     pub fn navigate_top_level(&mut self, target: Route) {
         self.nav_history.clear();
         self.route_return = Route::Dashboard;
         self.close_transient_overlays();
         self.route = target;
-        if target == Route::Flights {
-            self.refresh_flights_list();
+        match target {
+            Route::Dashboard => self.ensure_dashboard_started(),
+            Route::Flights => self.refresh_flights_list(),
+            _ => {}
         }
     }
 
@@ -2160,9 +2162,10 @@ impl State {
 
     // -- Import screens ------------------------------------------------------
 
-    /// Enter the import screen at the chooser step (the nav's "Log flight" / the
-    /// dashboard's header button) and fetch the history and import rules.
+    /// Enter the import screen at the chooser step (the sidebar's "Log flight" CTA)
+    /// and fetch the history and import rules.
     pub fn open_import(&mut self) {
+        self.close_transient_overlays();
         self.route = Route::Import;
         self.go_step(ImportStep::Chooser);
         self.notifications.clear_by_prefix("import-");

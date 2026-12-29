@@ -1,8 +1,8 @@
-//! View function for the app shell: a fixed top navigation over a centered content
-//! column (`max-w-5xl`), with the cards mirroring `apps/frontend/src/App.tsx` +
-//! `Dashboard.tsx`. The nav stays pinned while only the content pane scrolls, so the
-//! app feels like a native desktop window rather than a scrolling web page.
-//! Under `rune dev`, edits to function bodies in this file patch live without restarting.
+//! View function for the app shell: seamless custom window chrome over a fixed
+//! left sidebar (`216px`) and a centered scrollable content column (`max-w-5xl`).
+//! The sidebar, window drag strip, and notification rail stay pinned while only
+//! the content pane scrolls. Under `rune dev`, edits to function bodies in this
+//! file patch live without restarting.
 
 use rune::{Cx, El, ScrollSpec, col, el, row, spacer, text};
 
@@ -21,30 +21,51 @@ use crate::ui::model_detail::{
     model_delete_target_dropdown_overlay, model_detail_screen, model_photo_lightbox_overlay,
     model_settings_drawer_overlay,
 };
-use crate::ui::nav::top_nav;
+use crate::ui::nav::sidebar;
 use crate::ui::notifications::notification_rail;
 use crate::ui::settings::settings_screen;
 use crate::ui::theme::{self, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.active_palette();
-    let [top, _, bottom, _] = cx.safe_area();
+    // Keep Rune's own-frame window controls (minimize/maximize/close) legible across
+    // both dark and light HeliLog themes whenever the user switches appearance.
+    cx.caption_color(p.foreground);
 
-    let mut root = col()
-        .w_full()
+    let [safe_top, _, bottom, _] = cx.safe_area();
+    let insets = cx.chrome_insets();
+    let top = safe_top.max(insets.top);
+
+    let mut content_pane = col()
+        .key("content-pane")
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
-        .fill(p.background)
-        .pt(top)
-        .child(top_nav(&p, s.route).key("top-nav"))
-        .child(el().w_full().h(1.0).fill(p.border).key("nav-sep"));
+        .fill(p.background);
 
-    if let Some(rail) = notification_rail(s, &p) {
-        root = root.child(rail);
+    // Seamless custom titlebar drag band when Rune owns the window frame: gives
+    // users a full-width drag surface and keeps caption buttons clear of banners
+    // and page headers.
+    let has_custom_chrome = insets.height > 0.0;
+    if has_custom_chrome {
+        content_pane = content_pane.child(
+            el()
+                .key("window-drag-strip")
+                .w_full()
+                .h(insets.height)
+                .window_drag(),
+        );
     }
 
-    // Only the content pane scrolls; the nav and notification rail stay pinned
-    // like native app chrome.
-    root = root.child(
+    if let Some(rail) = notification_rail(s, &p) {
+        content_pane = content_pane.child(rail);
+    }
+
+    let content_top_pad = if has_custom_chrome { 8.0 } else { 32.0 };
+
+    // Only the content pane scrolls; the sidebar, drag band, and notification rail
+    // stay pinned like native app chrome.
+    content_pane = content_pane.child(
         col()
             .key("content-scroll")
             .w_full()
@@ -60,12 +81,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .w_full()
                             .max_w(theme::CONTENT_MAX_W)
                             .px(24.0)
-                            .py(32.0)
+                            .pt(content_top_pad)
                             .pb(32.0 + bottom)
                             .child(screen(s, &p)),
                     ),
             ),
     );
+
+    let mut root = row()
+        .w_full()
+        .h_full()
+        .fill(p.background)
+        .pt(top)
+        .child(sidebar(&p, s.route, insets).key("sidebar"))
+        .child(el().w(1.0).h_full().fill(p.border).key("sidebar-sep"))
+        .child(content_pane);
 
     if let Some((backdrop, menu)) = flights_model_dropdown_overlay(s, &p) {
         root = root.child(backdrop).child(menu);
@@ -102,25 +132,19 @@ fn screen(s: &State, p: &Palette) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Dashboard
+// Activity (home screen)
 // ---------------------------------------------------------------------------
 
 fn dashboard(s: &State, p: &Palette) -> El {
     let header = row()
         .w_full()
-        .mb(32.0)
+        .mb(28.0)
         .center_y()
-        .justify_between()
-        .child(text("Dashboard").font(H1).color(p.foreground))
-        .child(
-            button(p, "Log flight", Variant::Primary)
-                .key("log-flight")
-                .on_press(|s: &mut State| s.open_import()),
-        );
+        .child(text("Activity").font(H1).color(p.foreground));
 
     let body: El = match &s.dashboard {
         DashboardLoad::Idle | DashboardLoad::Loading => {
-            centered_note("Loading dashboard…", p.muted_foreground)
+            centered_note("Loading activity…", p.muted_foreground)
         }
         DashboardLoad::Error(msg) => col()
             .w_full()
@@ -307,7 +331,7 @@ fn placeholder(s: &State, p: &Palette) -> El {
                 .color(p.muted_foreground),
         )
         .child(
-            button(p, "Back to Dashboard", Variant::Outline)
+            button(p, "Back to Activity", Variant::Outline)
                 .on_press(|s: &mut State| s.route = Route::Dashboard),
         )
 }
