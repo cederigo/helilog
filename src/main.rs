@@ -11,6 +11,19 @@ use helilog::state::State;
 
 fn main() {
     let config = config::Config::load();
+    let headless = rune::is_headless();
+    // Enforce a single windowed instance per `data_dir` across Windows, macOS, and Linux
+    // before touching SQLite or sweeping stale imports: a second launch focuses/restores the
+    // existing window and exits cleanly without disturbing active imports.
+    if !headless {
+        let instance_id = config::single_instance_id(&config.data_dir);
+        if !rune::single_instance(&instance_id) {
+            eprintln!("HeliLog: another instance is already running; focusing existing window");
+            return;
+        }
+        rune::set_app_id(config::APP_ID);
+    }
+
     eprintln!(
         "HeliLog: data dir = {} (db = {})",
         config.data_dir.display(),
@@ -83,4 +96,8 @@ fn main() {
         .wheel_glide(false)
         .trackpad_momentum(false)
         .run();
+
+    if !headless {
+        rune::release_instance();
+    }
 }

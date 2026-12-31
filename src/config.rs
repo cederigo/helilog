@@ -13,7 +13,7 @@
 //!    (or `~/.config/HeliLog`) elsewhere.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,10 @@ use crate::ui::theme::{
 /// Environment variable that overrides the entire desktop data directory
 /// (`config.toml`, `helilog.db`, and `imports/`).
 pub const DATA_DIR_ENV: &str = "HELILOG_DATA_DIR";
+
+/// Reverse-DNS desktop application identifier (Wayland `app_id`, X11 `WM_CLASS`,
+/// Linux D-Bus `org.freedesktop.Application` name, and single-instance base ID).
+pub const APP_ID: &str = "com.helilog.app";
 
 /// Persisted hex representation of the custom color seeds for one polarity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +355,101 @@ pub fn default_data_dir() -> PathBuf {
         .join("HeliLog")
 }
 
+/// Stable cross-platform identifier for [`rune::single_instance`], scoped to `data_dir`.
+///
+/// - For the default OS data directory, returns [`APP_ID`] (`"com.helilog.app"`), matching
+///   the desktop app ID and Linux D-Bus `org.freedesktop.Application` bus name.
+/// - For custom `HELILOG_DATA_DIR` overrides (dev runs, tests, isolated profiles), appends a
+///   deterministic 64-bit hash segment (`com.helilog.app.d<16-hex>`) so isolated instances
+///   never collide with the user's primary HeliLog window while duplicate launches sharing the
+///   same custom `data_dir` still focus the existing window.
+pub fn single_instance_id(data_dir: &Path) -> String {
+    single_instance_id_with_default(data_dir, &default_data_dir())
+}
+
+fn single_instance_id_with_default(data_dir: &Path, default_dir: &Path) -> String {
+    let normalized = normalize_path_for_identity(data_dir);
+    let normalized_default = normalize_path_for_identity(default_dir);
+    if paths_match_for_identity(&normalized, &normalized_default) {
+        return APP_ID.to_owned();
+    }
+    let key = path_identity_bytes(&normalized);
+    let hash = fnv1a_64(&key);
+    // Prefix with `d` so the segment starts with an ASCII letter (valid D-Bus bus name)
+    // and stays compact for Unix `sockaddr_un` socket paths (103 B on macOS, 107 B on Linux).
+    format!("{APP_ID}.d{hash:016x}")
+}
+
+/// Best-effort canonicalization that yields the same path before and after a leaf directory
+/// is created (e.g. resolving macOS `/tmp` -> `/private/tmp` on the deepest existing ancestor)
+/// while collapsing redundant `.` / trailing separators.
+fn normalize_path_for_identity(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(current) = cursor {
+        if let Ok(canon) = fs::canonicalize(current) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        if let Some(name) = current.file_name() {
+            tail.push(name.to_os_string());
+            cursor = current.parent().filter(|p| !p.as_os_str().is_empty());
+        } else {
+            break;
+        }
+    }
+
+    // Relative path whose leading directory does not exist yet: anchor against cwd if available.
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(canon_cwd) = fs::canonicalize(cwd)
+    {
+        return push_clean_components(canon_cwd, path);
+    }
+
+    push_clean_components(PathBuf::new(), path)
+}
+
+fn push_clean_components(mut base: PathBuf, path: &Path) -> PathBuf {
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            other => base.push(other.as_os_str()),
+        }
+    }
+    base
+}
+
+fn paths_match_for_identity(a: &Path, b: &Path) -> bool {
+    path_identity_bytes(a) == path_identity_bytes(b)
+}
+
+fn path_identity_bytes(path: &Path) -> Vec<u8> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if cfg!(windows) {
+        raw.iter().map(u8::to_ascii_lowercase).collect()
+    } else {
+        raw.to_vec()
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,5 +570,49 @@ mod tests {
         assert_eq!(resolved.secondary, Rgb::new(0x00, 0xd4, 0xff));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_id_uses_app_id_for_default_dir_and_stable_hash_for_custom_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "helilog-single-instance-id-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test root");
+
+        let default_dir = root.join("default-profile");
+        let default_with_dot = default_dir.join(".");
+        assert_eq!(
+            single_instance_id_with_default(&default_dir, &default_dir),
+            APP_ID
+        );
+        assert_eq!(
+            single_instance_id_with_default(&default_with_dot, &default_dir),
+            APP_ID
+        );
+
+        // Custom data_dir produces a deterministic, compact, D-Bus-valid suffix that stays
+        // identical before and after the directory is created on disk.
+        let custom_a = root.join("profile-a");
+        let custom_b = root.join("profile-b");
+        let id_before_create = single_instance_id_with_default(&custom_a, &default_dir);
+        fs::create_dir_all(&custom_a).expect("create custom_a");
+        let id_after_create = single_instance_id_with_default(&custom_a, &default_dir);
+
+        assert_eq!(id_before_create, id_after_create);
+        assert!(id_after_create.starts_with(&format!("{APP_ID}.d")));
+        assert_eq!(id_after_create.len(), APP_ID.len() + 2 + 16);
+        assert!(
+            id_after_create
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.')
+        );
+        assert_ne!(
+            id_after_create,
+            single_instance_id_with_default(&custom_b, &default_dir)
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
