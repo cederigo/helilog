@@ -115,7 +115,7 @@ pub fn telemetry_chart_card(
         .gap(16.0)
         .child(
             text("TELEMETRY")
-                .font(theme::SECTION)
+                .font(p.font(theme::SECTION))
                 .color(p.muted_foreground),
         );
 
@@ -128,12 +128,12 @@ pub fn telemetry_chart_card(
                     .gap(6.0)
                     .child(
                         text("PEAK CURRENT")
-                            .font(theme::SECTION)
+                            .font(p.font(theme::SECTION))
                             .color(p.muted_foreground),
                     )
                     .child(
                         text(format::current(max_current))
-                            .font(CAPTION_NUM)
+                            .font(p.font(CAPTION_NUM))
                             .color(p.foreground),
                     ),
             );
@@ -145,12 +145,12 @@ pub fn telemetry_chart_card(
                     .gap(6.0)
                     .child(
                         text("MIN VOLTAGE")
-                            .font(theme::SECTION)
+                            .font(p.font(theme::SECTION))
                             .color(p.muted_foreground),
                     )
                     .child(
                         text(format::voltage(min_voltage))
-                            .font(CAPTION_NUM)
+                            .font(p.font(CAPTION_NUM))
                             .color(p.foreground),
                     ),
             );
@@ -163,7 +163,7 @@ pub fn telemetry_chart_card(
         header = header.child(
             text("Reset zoom")
                 .key("chart-reset-zoom")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(|s: &mut State| s.flight_chart.reset_zoom()),
@@ -219,7 +219,7 @@ fn legend_row(p: &Palette, chart: &TelemetryChartState) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.flight_chart.toggle_series(idx))
                 .child(el().size(12.0, 4.0).radius(2.0).fill(swatch_color))
-                .child(text(spec.name).font(CAPTION).color(label_color)),
+                .child(text(spec.name).font(p.font(CAPTION)).color(label_color)),
         );
     }
     items
@@ -367,7 +367,7 @@ fn tooltip_box(p: &Palette, sample: &TelemetryPoint, chart: &TelemetryChartState
         .border(1.0, p.border)
         .child(
             text(format::time_hms(sample.timestamp))
-                .font(TOOLTIP_TIME)
+                .font(p.font(TOOLTIP_TIME))
                 .color(p.foreground)
                 .pb(2.0),
         );
@@ -383,11 +383,11 @@ fn tooltip_box(p: &Palette, sample: &TelemetryPoint, chart: &TelemetryChartState
                 .center_y()
                 .gap(6.0)
                 .child(el().size(7.0, 7.0).radius(3.5).fill(spec.color(p.is_light())))
-                .child(text(spec.name).font(CAPTION).color(p.muted_foreground))
+                .child(text(spec.name).font(p.font(CAPTION)).color(p.muted_foreground))
                 .child(spacer())
                 .child(
                     text((spec.format_val)(sample))
-                        .font(CAPTION_NUM)
+                        .font(p.font(CAPTION_NUM))
                         .color(p.foreground),
                 ),
         );
@@ -413,7 +413,7 @@ fn x_axis_labels(
         labels = labels.child(
             text(label)
                 .key(format!("xtick-{i}"))
-                .font(CAPTION_NUM)
+                .font(p.font(CAPTION_NUM))
                 .color(p.muted_foreground),
         );
     }

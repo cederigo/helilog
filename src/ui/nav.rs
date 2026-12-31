@@ -95,12 +95,12 @@ pub fn sidebar(p: &Palette, active: Route, insets: ChromeInsets) -> El {
                 .gap(3.0)
                 .child(
                     text("HELILOG")
-                        .font(SIDEBAR_WORDMARK)
+                        .font(p.font(SIDEBAR_WORDMARK))
                         .color(p.primary_text),
                 )
                 .child(
                     text("Flight Logbook")
-                        .font(SIDEBAR_SUBTITLE)
+                        .font(p.font(SIDEBAR_SUBTITLE))
                         .color(p.muted_foreground),
                 ),
         );
@@ -158,7 +158,7 @@ pub fn sidebar(p: &Palette, active: Route, insets: ChromeInsets) -> El {
                 .child(icon(&ICON_PLUS, 14.0).color(p.primary_foreground))
                 .child(
                     text("LOG FLIGHT")
-                        .font(BUTTON)
+                        .font(p.font(BUTTON))
                         .color(p.primary_foreground),
                 ),
         );
@@ -216,5 +216,5 @@ fn nav_item(p: &Palette, target: Route, glyph: &'static Icon, active: bool) -> E
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| s.navigate_top_level(target))
         .child(icon(glyph, 16.0).color(icon_color))
-        .child(text(target.title()).font(label_font).color(label_color))
+        .child(text(target.title()).font(p.font(label_font)).color(label_color))
 }

@@ -5,7 +5,7 @@
 //! (`config`, `db`, `device`, `format`, `import`, `notifications`, `state`, `ui`, `view`).
 
 use helilog::{config, db, state, ui, view};
-use rune::{App, AppSpec, ColorScheme, Titlebar, Tx};
+use rune::{App, AppSpec, Titlebar, Tx};
 
 use helilog::state::State;
 
@@ -74,11 +74,7 @@ fn main() {
     if let Err(err) = rune::set_app_icon(ui::logo::APP_ICON_PNG) {
         eprintln!("HeliLog: cannot set app icon: {err}");
     }
-    let initial_scheme = if ui::theme::palette_for_id(&config.theme).is_light() {
-        ColorScheme::Light
-    } else {
-        ColorScheme::Dark
-    };
+    let initial_scheme = config.appearance.mode.to_color_scheme();
 
     App::new(spec)
         .init(move || State::new(config))

@@ -65,8 +65,8 @@ pub fn detail_top_bar(
         .hover_border(p.secondary)
         .cursor(Cursor::Pointer)
         .on_press(on_settings)
-        .child(text("⚙").font(CAPTION).color(p.foreground))
-        .child(text("SETTINGS").font(BUTTON).color(p.foreground));
+        .child(text("⚙").font(p.font(CAPTION)).color(p.foreground))
+        .child(text("SETTINGS").font(p.font(BUTTON)).color(p.foreground));
 
     if settings_badge {
         settings_btn = settings_btn.child(
@@ -217,7 +217,7 @@ pub fn banner_pill(
         .radius(theme::RADIUS_CONTROL)
         .fill(fill)
         .border(1.0, border)
-        .child(text(label).font(PILL_TEXT).color(fg));
+        .child(text(label).font(p.font(PILL_TEXT)).color(fg));
     if clickable {
         pill.hover_border(hover_border)
             .hover_fill(hover_fill)
@@ -241,11 +241,11 @@ pub fn kpi_card(
         .w_full()
         .items_end()
         .gap(8.0)
-        .child(text(value).font(KPI_VALUE).color(p.foreground));
+        .child(text(value).font(p.font(KPI_VALUE)).color(p.foreground));
     if let Some(sub) = subtitle {
         readout = readout.child(
             text(sub)
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .pb(2.0),
         );
@@ -269,7 +269,7 @@ pub fn kpi_card(
                 .gap(6.0)
                 .child(
                     text(label.to_uppercase())
-                        .font(SECTION)
+                        .font(p.font(SECTION))
                         .color(p.muted_foreground),
                 )
                 .child(readout),
@@ -293,7 +293,7 @@ pub fn settings_drawer_overlay(
         .center_y()
         .justify_between()
         .gap(12.0)
-        .child(text(title.to_owned()).font(BODY_BOLD).color(p.foreground))
+        .child(text(title.to_owned()).font(p.font(BODY_BOLD)).color(p.foreground))
         .child(
             button(p, "Close", Variant::Ghost)
                 .key(close_key)
@@ -332,8 +332,8 @@ pub fn settings_drawer_overlay(
 }
 
 /// Uppercase section heading inside a Settings slide-over drawer.
-pub fn drawer_section_label(label: &str, color: Color) -> El {
-    text(label.to_uppercase()).font(SECTION).color(color)
+pub fn drawer_section_label(p: &Palette, label: &str, color: Color) -> El {
+    text(label.to_uppercase()).font(p.font(SECTION)).color(color)
 }
 
 /// Hairline horizontal divider inside a Settings slide-over drawer.

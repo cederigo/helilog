@@ -42,9 +42,9 @@ pub fn stat_card(p: &Palette, label: &str, value: &str) -> El {
                     .w_full()
                     .h(20.0)
                     .center_y()
-                    .child(text(label.to_uppercase()).font(SECTION).color(p.muted_foreground)),
+                    .child(text(label.to_uppercase()).font(p.font(SECTION)).color(p.muted_foreground)),
             )
-            .child(text(value.to_owned()).font(STAT_VALUE).color(p.foreground)),
+            .child(text(value.to_owned()).font(p.font(STAT_VALUE)).color(p.foreground)),
     )
 }
 
@@ -67,7 +67,7 @@ pub fn streak_stat_card(p: &Palette, current_days: i64, best_days: i64) -> El {
         .border(1.0, p.border)
         .child(
             text(format!("BEST {best_days}D"))
-                .font(STREAK_BADGE)
+                .font(p.font(STREAK_BADGE))
                 .color(p.muted_foreground),
         );
 
@@ -91,13 +91,13 @@ pub fn streak_stat_card(p: &Palette, current_days: i64, best_days: i64) -> El {
                         .h(20.0)
                         .center_y()
                         .gap(8.0)
-                        .child(text("CURRENT STREAK").font(SECTION).color(label_color))
+                        .child(text("CURRENT STREAK").font(p.font(SECTION)).color(label_color))
                         .child(spacer())
                         .child(best_badge),
                 )
                 .child(
                     text(crate::format::streak_days(current_days))
-                        .font(STREAK_VALUE)
+                        .font(p.font(STREAK_VALUE))
                         .color(value_color),
                 ),
         )
@@ -112,7 +112,7 @@ pub fn card_header(p: &Palette, title: &str, action: Option<El>) -> El {
         .pt(16.0)
         .pb(8.0)
         .center_y()
-        .child(text(title.to_uppercase()).font(SECTION).color(p.muted_foreground));
+        .child(text(title.to_uppercase()).font(p.font(SECTION)).color(p.muted_foreground));
     if let Some(action) = action {
         header = header.child(spacer()).child(action);
     }
@@ -136,20 +136,20 @@ pub fn rank_row(p: &Palette, rank: usize, name: El, count: &str) -> El {
         .center_y()
         .child(
             text(rank.to_string())
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .w(16.0)
                 .align(Align::End),
         )
         .child(name)
         .child(spacer())
-        .child(text(count.to_owned()).font(CAPTION).color(p.muted_foreground))
+        .child(text(count.to_owned()).font(p.font(CAPTION)).color(p.muted_foreground))
 }
 
 /// A sky-colored list-row name: `text-sm font-medium text-brand-sky`, clickable.
 pub fn link_name(p: &Palette, label: &str) -> El {
     text(label.to_owned())
-        .font(BODY_MEDIUM)
+        .font(p.font(BODY_MEDIUM))
         .color(p.secondary)
         .cursor(rune::Cursor::Pointer)
 }

@@ -152,11 +152,11 @@ pub fn activity_heatmap_card(
         .pb(12.0)
         .center_y()
         .gap(12.0)
-        .child(text("FLIGHT ACTIVITY").font(SECTION).color(p.muted_foreground))
+        .child(text("FLIGHT ACTIVITY").font(p.font(SECTION)).color(p.muted_foreground))
         .child(
             text(count_caption)
                 .key("activity-year-count")
-                .font(SUMMARY_NUM)
+                .font(p.font(SUMMARY_NUM))
                 .color(p.foreground),
         )
         .child(spacer())
@@ -172,7 +172,7 @@ pub fn activity_heatmap_card(
         month_strip = month_strip.child(
             text(m.label)
                 .key(format!("month-{}-{}", year, m.week_idx))
-                .font(AXIS_LABEL)
+                .font(p.font(AXIS_LABEL))
                 .color(p.muted_foreground)
                 .absolute(x, 0.0),
         );
@@ -194,7 +194,7 @@ pub fn activity_heatmap_card(
                 .h(CELL_SIZE)
                 .center_y()
                 .justify_end()
-                .child(text(label).font(AXIS_LABEL).color(p.muted_foreground))
+                .child(text(label).font(p.font(AXIS_LABEL)).color(p.muted_foreground))
                 .absolute(0.0, y),
         );
     }
@@ -290,7 +290,7 @@ pub fn activity_heatmap_card(
         .center_y()
         .child(
             text(footer_summary)
-                .font(CAPTION_NUM)
+                .font(p.font(CAPTION_NUM))
                 .color(p.muted_foreground),
         )
         .child(spacer())
@@ -340,7 +340,7 @@ fn year_pills(p: &Palette, available_years: &[i32], active_year: i32, offset: us
             .cursor(Cursor::Pointer)
             .child(
                 text(year.to_string())
-                    .font(PILL_TEXT)
+                    .font(p.font(PILL_TEXT))
                     .color(if is_active { p.foreground } else { p.muted_foreground }),
             );
         if !is_active {
@@ -377,7 +377,7 @@ fn pager_pill(p: &Palette, key: &str, glyph: &str, enabled: bool, delta: isize) 
         .radius(theme::RADIUS_CONTROL)
         .fill(p.background)
         .border(1.0, p.border)
-        .child(text(glyph.to_owned()).font(PILL_TEXT).color(fg));
+        .child(text(glyph.to_owned()).font(p.font(PILL_TEXT)).color(fg));
     if enabled {
         pill = pill
             .hover_fill(p.row_hover)
@@ -392,7 +392,7 @@ fn legend(p: &Palette) -> El {
         .key("activity-legend")
         .center_y()
         .gap(4.0)
-        .child(text("Less").font(CAPTION).color(p.muted_foreground));
+        .child(text("Less").font(p.font(CAPTION)).color(p.muted_foreground));
     for (idx, &color) in p.heatmap_levels().iter().enumerate() {
         row_el = row_el.child(
             el().key(format!("legend-lvl-{idx}"))
@@ -401,7 +401,7 @@ fn legend(p: &Palette) -> El {
                 .fill(color),
         );
     }
-    row_el.child(text("More").font(CAPTION).color(p.muted_foreground))
+    row_el.child(text("More").font(p.font(CAPTION)).color(p.muted_foreground))
 }
 
 fn format_tooltip_models(models: &[(String, i64)]) -> String {
@@ -442,7 +442,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
         .border(1.0, p.border)
         .child(
             text(format::naive_date_long(date))
-                .font(TOOLTIP_TITLE)
+                .font(p.font(TOOLTIP_TITLE))
                 .color(p.foreground),
         );
 
@@ -455,12 +455,12 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
                 .center_y()
                 .child(
                     text(format!("{} {flights_word}", day.flight_count))
-                        .font(TOOLTIP_TITLE)
+                        .font(p.font(TOOLTIP_TITLE))
                         .color(p.primary_text),
                 )
                 .child(
                     text(format!("· {}", format::total_duration(day.total_duration)))
-                        .font(CAPTION_NUM)
+                        .font(p.font(CAPTION_NUM))
                         .color(p.foreground),
                 ),
         );
@@ -468,7 +468,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
             let models_summary = format_tooltip_models(&day.models);
             box_el = box_el.child(
                 text(models_summary)
-                    .font(CAPTION)
+                    .font(p.font(CAPTION))
                     .color(p.muted_foreground)
                     .w_full()
                     .min_w(0.0)
@@ -478,7 +478,7 @@ fn tooltip_box(p: &Palette, date: NaiveDate, day: Option<&ActivityDay>) -> El {
     } else {
         box_el = box_el.child(
             text("No flights")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground),
         );
     }

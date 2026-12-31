@@ -44,7 +44,7 @@ pub fn button(p: &Palette, label: &str, variant: Variant) -> El {
         .fill(fill)
         .hover_fill(hover)
         .cursor(Cursor::Pointer)
-        .child(text(label.to_uppercase()).font(BUTTON).color(fg));
+        .child(text(label.to_uppercase()).font(p.font(BUTTON)).color(fg));
     if let Some(border_color) = border {
         btn = btn.border(1.0, border_color);
     }
@@ -72,7 +72,7 @@ pub fn disabled_button(p: &Palette, label: &str, variant: Variant) -> El {
         .center()
         .radius(theme::RADIUS_CONTROL)
         .fill(fill)
-        .child(text(label.to_uppercase()).font(BUTTON).color(fg));
+        .child(text(label.to_uppercase()).font(p.font(BUTTON)).color(fg));
     if let Some(border_color) = border {
         btn = btn.border(1.0, border_color);
     }

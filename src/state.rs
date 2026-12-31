@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use chrono::{Datelike, Local, NaiveDate};
 use rune::{Image, ImageCache, Latest, TextEdit, Tx, Waker};
 
-use crate::config::Config;
+use crate::config::{Config, ModeThemeConfig, SerializedSeeds};
 use crate::db::{self, flights, import_rules, models, stats};
 use crate::db::imports::{ImportRecord, ImportStatus};
 use crate::device::watcher::{self, DeviceWatcherHandle};
@@ -62,7 +62,7 @@ use crate::notifications::{
     ActiveImport, BannerAction, BannerActionStyle, BannerTone, DetectedDevicePrompt,
     NotificationAction, NotificationBanner, NotificationStore, ProjectionInput, project_banners,
 };
-use crate::ui::theme::{self, Palette};
+use crate::ui::theme::{self, AppearanceMode, FontFamily, FontSize, Palette, Rgb, SeedSlot, ThemeMode};
 
 /// Top-level screens of the app.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -406,8 +406,22 @@ pub struct State {
     /// Multi-step back-navigation stack (mirrors React Router's `navigate(-1)`).
     nav_history: Vec<Route>,
     pub config: Config,
-    /// Non-fatal error from persisting a theme change to `config.toml`.
-    pub theme_save_error: Option<String>,
+    /// Non-fatal error from persisting appearance settings to `config.toml`.
+    pub appearance_save_error: Option<String>,
+    /// Open state of the Appearance Preset dropdown in Settings.
+    pub settings_preset_menu_open: bool,
+    /// Open state of the Appearance Font dropdown in Settings.
+    pub settings_font_menu_open: bool,
+    /// Currently open anchored color picker popover in Settings (`(polarity, seed slot)`).
+    pub settings_color_picker: Option<(ThemeMode, SeedSlot)>,
+    /// Preserved HSV hue (`0..360`) while dragging in the color picker so dark/gray
+    /// picks don't snap the hue bar back to 0°.
+    pub settings_picker_hue: f64,
+    /// Per-polarity `#rrggbb` text inputs for Background / Card / Border / Foreground / Primary / Secondary.
+    pub settings_hex_dark: [TextEdit; 6],
+    pub settings_hex_light: [TextEdit; 6],
+    settings_hex_dark_last: [String; 6],
+    settings_hex_light_last: [String; 6],
     pub dashboard: DashboardLoad,
     pub dashboard_activity: DashboardActivityState,
     pub dashboard_day_flights: DayFlightsLoad,
@@ -628,12 +642,24 @@ pub struct State {
 
 impl State {
     pub fn new(config: Config) -> Self {
+        let (settings_hex_dark, settings_hex_dark_last) =
+            hex_edits_for_seeds(config.appearance.resolved_seeds(ThemeMode::Dark));
+        let (settings_hex_light, settings_hex_light_last) =
+            hex_edits_for_seeds(config.appearance.resolved_seeds(ThemeMode::Light));
         Self {
             route: Route::default(),
             route_return: Route::Dashboard,
             nav_history: Vec::new(),
             config,
-            theme_save_error: None,
+            appearance_save_error: None,
+            settings_preset_menu_open: false,
+            settings_font_menu_open: false,
+            settings_color_picker: None,
+            settings_picker_hue: 0.0,
+            settings_hex_dark,
+            settings_hex_light,
+            settings_hex_dark_last,
+            settings_hex_light_last,
             dashboard: DashboardLoad::default(),
             dashboard_activity: DashboardActivityState::default(),
             dashboard_day_flights: DayFlightsLoad::default(),
@@ -746,23 +772,340 @@ impl State {
         }
     }
 
-    /// Canonical ID of the currently active built-in theme.
-    pub fn active_theme_id(&self) -> &'static str {
-        theme::normalize_theme_id(&self.config.theme)
+    /// Resolved surface polarity (`Dark` or `Light`) for the current frame.
+    pub fn resolved_mode(&self, system_dark: bool) -> ThemeMode {
+        self.config.appearance.mode.resolve(system_dark)
     }
 
     /// Resolve the active [`Palette`] for rendering the current frame.
-    pub fn active_palette(&self) -> Palette {
-        theme::palette_for_id(&self.config.theme)
+    pub fn active_palette(&self, system_dark: bool) -> Palette {
+        self.config.appearance.palette(system_dark)
     }
 
-    /// Switch the active theme immediately and persist the choice to `config.toml`.
-    pub fn set_theme(&mut self, theme_id: &str) {
-        let canonical = theme::normalize_theme_id(theme_id);
-        self.config.theme = canonical.to_owned();
+    /// Borrow the hex [`TextEdit`] for `(mode, slot)`.
+    pub fn settings_hex_edit(&self, mode: ThemeMode, slot: SeedSlot) -> &TextEdit {
+        match mode {
+            ThemeMode::Dark => &self.settings_hex_dark[slot.index()],
+            ThemeMode::Light => &self.settings_hex_light[slot.index()],
+        }
+    }
+
+    /// Mutably borrow the hex [`TextEdit`] for `(mode, slot)`.
+    pub fn settings_hex_edit_mut(&mut self, mode: ThemeMode, slot: SeedSlot) -> &mut TextEdit {
+        match mode {
+            ThemeMode::Dark => &mut self.settings_hex_dark[slot.index()],
+            ThemeMode::Light => &mut self.settings_hex_light[slot.index()],
+        }
+    }
+
+    /// Switch the appearance mode (`System` / `Light` / `Dark`), update native window
+    /// chrome live, and persist to `config.toml`.
+    pub fn set_appearance_mode(&mut self, mode: AppearanceMode, tx: &mut Tx) {
+        self.config.appearance.mode = mode;
+        self.settings_preset_menu_open = false;
+        self.settings_font_menu_open = false;
+        self.settings_color_picker = None;
+        tx.set_color_scheme(mode.to_color_scheme());
+        self.persist_appearance();
+    }
+
+    /// Switch the active UI typeface family and persist to `config.toml`.
+    pub fn set_appearance_font(&mut self, font: FontFamily) {
+        self.settings_font_menu_open = false;
+        if self.config.appearance.font == font {
+            return;
+        }
+        self.config.appearance.font = font;
+        self.persist_appearance();
+    }
+
+    /// Switch the active UI font size scale and persist to `config.toml`.
+    pub fn set_appearance_font_size(&mut self, font_size: FontSize) {
+        self.settings_font_menu_open = false;
+        self.settings_preset_menu_open = false;
+        self.settings_color_picker = None;
+        if self.config.appearance.font_size == font_size {
+            return;
+        }
+        self.config.appearance.font_size = font_size;
+        self.persist_appearance();
+    }
+
+    /// Switch the active polarity's preset (`"logo-700"`, `"goosky"`, or `"custom"`).
+    /// Choosing a paired built-in preset also keeps the opposite polarity in sync
+    /// unless that opposite polarity has been customized.
+    pub fn set_appearance_preset(&mut self, active_mode: ThemeMode, preset_id: &str) {
+        self.settings_preset_menu_open = false;
+        self.settings_font_menu_open = false;
+        self.settings_color_picker = None;
+        let canonical = theme::normalize_preset_id(preset_id);
+        if canonical == theme::PRESET_CUSTOM {
+            let current = self.config.appearance.resolved_seeds(active_mode);
+            *self.config.appearance.for_mode_mut(active_mode) = ModeThemeConfig {
+                preset: theme::PRESET_CUSTOM.to_owned(),
+                seeds: Some(SerializedSeeds::from_theme_seeds(current)),
+            };
+            self.sync_hex_inputs_for_mode(active_mode);
+        } else {
+            *self.config.appearance.for_mode_mut(active_mode) =
+                ModeThemeConfig::for_preset(canonical);
+            self.sync_hex_inputs_for_mode(active_mode);
+
+            let other = match active_mode {
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::Dark,
+            };
+            if !self.config.appearance.for_mode(other).is_custom() {
+                *self.config.appearance.for_mode_mut(other) =
+                    ModeThemeConfig::for_preset(canonical);
+                self.sync_hex_inputs_for_mode(other);
+            }
+        }
+        self.persist_appearance();
+    }
+
+    /// Toggle the anchored color picker popover for `(mode, slot)`.
+    pub fn toggle_settings_color_picker(&mut self, mode: ThemeMode, slot: SeedSlot) {
+        self.settings_preset_menu_open = false;
+        self.settings_font_menu_open = false;
+        if self.settings_color_picker == Some((mode, slot)) {
+            self.settings_color_picker = None;
+        } else {
+            let current = self.config.appearance.resolved_seeds(mode).get(slot);
+            let (h, _, _) = current.to_hsv();
+            self.settings_picker_hue = h;
+            self.settings_color_picker = Some((mode, slot));
+        }
+    }
+
+    /// Update one seed color for `mode` (switching that mode's preset to `"custom"`).
+    /// Pass `persist = false` during continuous pointer drags and `true` on release.
+    pub fn set_appearance_seed(
+        &mut self,
+        mode: ThemeMode,
+        slot: SeedSlot,
+        rgb: Rgb,
+        persist: bool,
+    ) {
+        let updated = self.config.appearance.resolved_seeds(mode).with(slot, rgb);
+        *self.config.appearance.for_mode_mut(mode) = ModeThemeConfig {
+            preset: theme::PRESET_CUSTOM.to_owned(),
+            seeds: Some(SerializedSeeds::from_theme_seeds(updated)),
+        };
+        self.sync_hex_input_slot(mode, slot, rgb);
+        if updated.card.is_none() && matches!(slot, SeedSlot::Background | SeedSlot::Foreground) {
+            self.sync_hex_input_slot(mode, SeedSlot::Card, updated.effective_card());
+        }
+        if updated.border.is_none()
+            && matches!(
+                slot,
+                SeedSlot::Background | SeedSlot::Card | SeedSlot::Foreground
+            )
+        {
+            self.sync_hex_input_slot(mode, SeedSlot::Border, updated.effective_border());
+        }
+        if persist {
+            self.persist_appearance();
+        }
+    }
+
+    /// Toggle whether `mode`'s card surface is derived automatically from `background`
+    /// (`derive = true`) or controlled by an explicit custom color (`derive = false`).
+    pub fn set_card_derive_from_background(&mut self, mode: ThemeMode, derive: bool) {
+        let current = self.config.appearance.resolved_seeds(mode);
+        let updated = if derive {
+            if self.settings_color_picker == Some((mode, SeedSlot::Card)) {
+                self.settings_color_picker = None;
+            }
+            current.with_card(None)
+        } else {
+            current.with_card(Some(current.effective_card()))
+        };
+        self.apply_optional_seed_update(mode, updated, derive);
+        self.sync_hex_input_slot(mode, SeedSlot::Card, updated.effective_card());
+        if updated.border.is_none() {
+            self.sync_hex_input_slot(mode, SeedSlot::Border, updated.effective_border());
+        }
+        self.persist_appearance();
+    }
+
+    /// Toggle whether `mode`'s border/divider color is derived automatically from the
+    /// active surface (`derive = true`) or controlled by an explicit custom color.
+    pub fn set_border_derive(&mut self, mode: ThemeMode, derive: bool) {
+        let current = self.config.appearance.resolved_seeds(mode);
+        let updated = if derive {
+            if self.settings_color_picker == Some((mode, SeedSlot::Border)) {
+                self.settings_color_picker = None;
+            }
+            current.with_border(None)
+        } else {
+            current.with_border(Some(current.effective_border()))
+        };
+        self.apply_optional_seed_update(mode, updated, derive);
+        self.sync_hex_input_slot(mode, SeedSlot::Border, updated.effective_border());
+        self.persist_appearance();
+    }
+
+    fn apply_optional_seed_update(
+        &mut self,
+        mode: ThemeMode,
+        updated: theme::ThemeSeeds,
+        snap_to_preset_if_matching: bool,
+    ) {
+        if snap_to_preset_if_matching
+            && let Some(matched) = theme::BUILTIN_PRESETS
+                .iter()
+                .find(|preset| preset.seeds_for(mode) == updated)
+        {
+            *self.config.appearance.for_mode_mut(mode) = ModeThemeConfig::for_preset(matched.id);
+        } else {
+            *self.config.appearance.for_mode_mut(mode) = ModeThemeConfig {
+                preset: theme::PRESET_CUSTOM.to_owned(),
+                seeds: Some(SerializedSeeds::from_theme_seeds(updated)),
+            };
+        }
+    }
+
+    /// Update one seed color from HSV controls inside the color picker popover while
+    /// preserving the active hue across achromatic drags.
+    pub fn set_appearance_seed_hsv(
+        &mut self,
+        mode: ThemeMode,
+        slot: SeedSlot,
+        h: f64,
+        s: f64,
+        v: f64,
+        persist: bool,
+    ) {
+        self.settings_picker_hue = h.rem_euclid(360.0);
+        let rgb = Rgb::from_hsv(self.settings_picker_hue, s, v);
+        self.set_appearance_seed(mode, slot, rgb, persist);
+    }
+
+    /// Normalize a hex field on Enter: apply valid `#rgb`/`#rrggbb` canonically or
+    /// restore the active seed's hex if invalid.
+    pub fn commit_settings_hex_slot(&mut self, mode: ThemeMode, slot: SeedSlot) {
+        let raw = self.settings_hex_edit(mode, slot).text.clone();
+        if let Some(rgb) = Rgb::from_hex(&raw) {
+            let (h, _, _) = rgb.to_hsv();
+            if self.settings_color_picker == Some((mode, slot)) {
+                self.settings_picker_hue = h;
+            }
+            self.set_appearance_seed(mode, slot, rgb, true);
+        } else {
+            let current = self.config.appearance.resolved_seeds(mode).get(slot);
+            self.sync_hex_input_slot(mode, slot, current);
+        }
+    }
+
+    /// Reset `mode` back to the default built-in preset (`Logo 700`) and clear custom seeds.
+    pub fn reset_appearance_mode(&mut self, mode: ThemeMode) {
+        self.settings_preset_menu_open = false;
+        self.settings_color_picker = None;
+        *self.config.appearance.for_mode_mut(mode) = ModeThemeConfig::default();
+        self.sync_hex_inputs_for_mode(mode);
+        self.persist_appearance();
+    }
+
+    /// React to live keystrokes in Settings hex inputs (called from [`poll`]).
+    pub fn sync_settings_hex_edits(&mut self) -> bool {
+        if self.route != Route::Settings {
+            return false;
+        }
+        let mut changed = false;
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for slot in SeedSlot::ALL {
+                let idx = slot.index();
+                let current_text = match mode {
+                    ThemeMode::Dark => self.settings_hex_dark[idx].text.clone(),
+                    ThemeMode::Light => self.settings_hex_light[idx].text.clone(),
+                };
+                let last_text = match mode {
+                    ThemeMode::Dark => &mut self.settings_hex_dark_last[idx],
+                    ThemeMode::Light => &mut self.settings_hex_light_last[idx],
+                };
+                if current_text == *last_text {
+                    continue;
+                }
+                *last_text = current_text.clone();
+                changed = true;
+                if let Some(rgb) = Rgb::from_hex(&current_text) {
+                    let current_seeds = self.config.appearance.resolved_seeds(mode);
+                    let existing = current_seeds.get(slot);
+                    let was_derived = (slot == SeedSlot::Card && current_seeds.card.is_none())
+                        || (slot == SeedSlot::Border && current_seeds.border.is_none());
+                    if rgb != existing
+                        || was_derived
+                        || !self.config.appearance.for_mode(mode).is_custom()
+                    {
+                        let updated = current_seeds.with(slot, rgb);
+                        *self.config.appearance.for_mode_mut(mode) = ModeThemeConfig {
+                            preset: theme::PRESET_CUSTOM.to_owned(),
+                            seeds: Some(SerializedSeeds::from_theme_seeds(updated)),
+                        };
+                        if updated.card.is_none()
+                            && matches!(slot, SeedSlot::Background | SeedSlot::Foreground)
+                        {
+                            self.sync_hex_input_slot(mode, SeedSlot::Card, updated.effective_card());
+                        }
+                        if updated.border.is_none()
+                            && matches!(
+                                slot,
+                                SeedSlot::Background | SeedSlot::Card | SeedSlot::Foreground
+                            )
+                        {
+                            self.sync_hex_input_slot(
+                                mode,
+                                SeedSlot::Border,
+                                updated.effective_border(),
+                            );
+                        }
+                        if self.settings_color_picker == Some((mode, slot)) {
+                            let (h, _, _) = rgb.to_hsv();
+                            self.settings_picker_hue = h;
+                        }
+                        self.persist_appearance();
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn sync_hex_inputs_for_mode(&mut self, mode: ThemeMode) {
+        let seeds = self.config.appearance.resolved_seeds(mode);
+        let (edits, lasts) = hex_edits_for_seeds(seeds);
+        match mode {
+            ThemeMode::Dark => {
+                self.settings_hex_dark = edits;
+                self.settings_hex_dark_last = lasts;
+            }
+            ThemeMode::Light => {
+                self.settings_hex_light = edits;
+                self.settings_hex_light_last = lasts;
+            }
+        }
+    }
+
+    fn sync_hex_input_slot(&mut self, mode: ThemeMode, slot: SeedSlot, rgb: Rgb) {
+        let hex = rgb.to_hex();
+        let idx = slot.index();
+        match mode {
+            ThemeMode::Dark => {
+                self.settings_hex_dark[idx] = TextEdit::new(&hex);
+                self.settings_hex_dark_last[idx] = hex;
+            }
+            ThemeMode::Light => {
+                self.settings_hex_light[idx] = TextEdit::new(&hex);
+                self.settings_hex_light_last[idx] = hex;
+            }
+        }
+    }
+
+    fn persist_appearance(&mut self) {
         match self.config.save() {
-            Ok(()) => self.theme_save_error = None,
-            Err(err) => self.theme_save_error = Some(err.to_string()),
+            Ok(()) => self.appearance_save_error = None,
+            Err(err) => self.appearance_save_error = Some(err.to_string()),
         }
     }
 
@@ -1055,6 +1398,9 @@ impl State {
         self.model_delete_target_menu_open = false;
         self.model_photo_lightbox_id = None;
         self.model_photo_lightbox_image = None;
+        self.settings_preset_menu_open = false;
+        self.settings_font_menu_open = false;
+        self.settings_color_picker = None;
     }
 
     fn push_history(&mut self, from: Route) {
@@ -3154,7 +3500,7 @@ impl State {
 pub fn poll(state: &mut State, _tx: &mut Tx) -> bool {
     state.ensure_dashboard_started();
     state.ensure_flights_list_synced();
-    let mut changed = false;
+    let mut changed = state.sync_settings_hex_edits();
     if let Some(result) = state.dashboard_latest.take() {
         changed |= state.apply_dashboard(result);
     }
@@ -3237,6 +3583,26 @@ fn wake_ui(waker: &Option<Waker>) {
     if let Some(waker) = waker {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker()));
     }
+}
+
+fn hex_edits_for_seeds(seeds: theme::ThemeSeeds) -> ([TextEdit; 6], [String; 6]) {
+    let hexes = [
+        seeds.background.to_hex(),
+        seeds.effective_card().to_hex(),
+        seeds.effective_border().to_hex(),
+        seeds.foreground.to_hex(),
+        seeds.primary.to_hex(),
+        seeds.secondary.to_hex(),
+    ];
+    let edits = [
+        TextEdit::new(&hexes[0]),
+        TextEdit::new(&hexes[1]),
+        TextEdit::new(&hexes[2]),
+        TextEdit::new(&hexes[3]),
+        TextEdit::new(&hexes[4]),
+        TextEdit::new(&hexes[5]),
+    ];
+    (edits, hexes)
 }
 
 // ---------------------------------------------------------------------------
@@ -4005,28 +4371,126 @@ mod tests {
     }
 
     #[test]
-    fn set_theme_updates_active_palette_and_persists_to_config() {
+    fn appearance_settings_support_mode_paired_presets_custom_seeds_and_reset() {
+        use super::Route;
         use crate::config::Config;
-        use crate::ui::theme;
+        use crate::ui::theme::{self, AppearanceMode, Rgb, SeedSlot, ThemeMode};
 
-        let (_db, mut s) = state_on("theme-selection");
-        assert_eq!(s.active_theme_id(), theme::DEFAULT_THEME_ID);
-        assert!(!s.active_palette().is_light());
+        let (_db, mut s) = state_on("appearance-settings");
+        let mut tx = Tx::default();
+        assert_eq!(s.config.appearance.mode, AppearanceMode::Dark);
+        assert_eq!(s.resolved_mode(false), ThemeMode::Dark);
+        assert!(!s.active_palette(false).is_light());
 
-        s.set_theme(theme::THEME_GOOSKY_LIGHT_ID);
-        assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_LIGHT_ID);
-        assert!(s.active_palette().is_light());
-        assert_eq!(s.theme_save_error, None);
+        // Switching to System follows the live `system_dark` flag.
+        s.set_appearance_mode(AppearanceMode::System, &mut tx);
+        assert_eq!(s.resolved_mode(true), ThemeMode::Dark);
+        assert_eq!(s.resolved_mode(false), ThemeMode::Light);
+        assert!(s.active_palette(false).is_light());
+        assert!(!s.active_palette(true).is_light());
 
+        // Choosing a built-in preset syncs both Dark and Light when neither is custom.
+        s.set_appearance_preset(ThemeMode::Dark, theme::PRESET_GOOSKY);
+        assert_eq!(s.config.appearance.dark.preset, theme::PRESET_GOOSKY);
+        assert_eq!(s.config.appearance.light.preset, theme::PRESET_GOOSKY);
+        assert_eq!(s.appearance_save_error, None);
+
+        // Editing a Dark seed switches only Dark to Custom without altering Light.
+        let custom_bg = Rgb::new(0x14, 0x18, 0x24);
+        s.set_appearance_seed(ThemeMode::Dark, SeedSlot::Background, custom_bg, true);
+        assert_eq!(s.config.appearance.dark.preset, theme::PRESET_CUSTOM);
+        assert_eq!(
+            s.config.appearance.resolved_seeds(ThemeMode::Dark).background,
+            custom_bg
+        );
+        assert_eq!(s.config.appearance.light.preset, theme::PRESET_GOOSKY);
+        assert_eq!(
+            s.settings_hex_edit(ThemeMode::Dark, SeedSlot::Background).text,
+            "#141824"
+        );
+
+        // Switching Light preset while Dark is Custom preserves Dark's custom seeds.
+        s.set_appearance_preset(ThemeMode::Light, theme::PRESET_LOGO_700);
+        assert_eq!(s.config.appearance.light.preset, theme::PRESET_LOGO_700);
+        assert_eq!(s.config.appearance.dark.preset, theme::PRESET_CUSTOM);
+        assert_eq!(
+            s.config.appearance.resolved_seeds(ThemeMode::Dark).background,
+            custom_bg
+        );
+
+        // Persisted state reloads cleanly.
         let reloaded = Config::load_from(s.config.data_dir.clone());
-        assert_eq!(reloaded.theme, theme::THEME_GOOSKY_LIGHT_ID);
+        assert_eq!(reloaded.appearance.mode, AppearanceMode::System);
+        assert_eq!(reloaded.appearance.dark.preset, theme::PRESET_CUSTOM);
+        assert_eq!(
+            reloaded.appearance.resolved_seeds(ThemeMode::Dark).background,
+            custom_bg
+        );
+        assert_eq!(reloaded.appearance.light.preset, theme::PRESET_LOGO_700);
 
-        s.set_theme(theme::THEME_GOOSKY_DARK_ID);
-        assert_eq!(s.active_theme_id(), theme::THEME_GOOSKY_DARK_ID);
-        assert!(!s.active_palette().is_light());
+        // Live hex typing on Settings updates seeds and switches to Custom.
+        s.route = Route::Settings;
+        s.settings_hex_edit_mut(ThemeMode::Light, SeedSlot::Primary)
+            .text = "#ff2288".to_owned();
+        assert!(s.sync_settings_hex_edits());
+        assert_eq!(s.config.appearance.light.preset, theme::PRESET_CUSTOM);
+        assert_eq!(
+            s.config.appearance.resolved_seeds(ThemeMode::Light).primary,
+            Rgb::new(0xff, 0x22, 0x88)
+        );
 
-        s.set_theme(theme::THEME_LOGO_700_LIGHT_ID);
-        assert_eq!(s.active_theme_id(), theme::THEME_LOGO_700_LIGHT_ID);
-        assert!(s.active_palette().is_light());
+        // Card surface derives automatically from custom Background until overridden.
+        assert_eq!(s.config.appearance.resolved_seeds(ThemeMode::Dark).card, None);
+        assert_eq!(
+            s.settings_hex_edit(ThemeMode::Dark, SeedSlot::Card).text,
+            s.config
+                .appearance
+                .resolved_seeds(ThemeMode::Dark)
+                .effective_card()
+                .to_hex()
+        );
+
+        // Disabling derive locks Card to an explicit color; setting a custom Card persists.
+        let custom_card = Rgb::new(0x1e, 0x24, 0x36);
+        s.set_card_derive_from_background(ThemeMode::Dark, false);
+        assert!(s.config.appearance.resolved_seeds(ThemeMode::Dark).card.is_some());
+        s.set_appearance_seed(ThemeMode::Dark, SeedSlot::Card, custom_card, true);
+        assert_eq!(
+            s.config.appearance.resolved_seeds(ThemeMode::Dark).card,
+            Some(custom_card)
+        );
+
+        // Re-enabling derive clears the explicit Card override while keeping custom Background.
+        s.set_card_derive_from_background(ThemeMode::Dark, true);
+        assert_eq!(s.config.appearance.resolved_seeds(ThemeMode::Dark).card, None);
+        assert_eq!(s.config.appearance.dark.preset, theme::PRESET_CUSTOM);
+
+        // Border derives automatically until overridden, then persists cleanly.
+        let custom_border = Rgb::new(0x4a, 0x55, 0x78);
+        assert_eq!(s.config.appearance.resolved_seeds(ThemeMode::Dark).border, None);
+        s.set_border_derive(ThemeMode::Dark, false);
+        assert!(s.config.appearance.resolved_seeds(ThemeMode::Dark).border.is_some());
+        s.set_appearance_seed(ThemeMode::Dark, SeedSlot::Border, custom_border, true);
+        assert_eq!(
+            s.config.appearance.resolved_seeds(ThemeMode::Dark).border,
+            Some(custom_border)
+        );
+        s.set_border_derive(ThemeMode::Dark, true);
+        assert_eq!(s.config.appearance.resolved_seeds(ThemeMode::Dark).border, None);
+
+        // Resetting Light restores Logo 700 defaults while leaving Dark custom intact.
+        s.reset_appearance_mode(ThemeMode::Light);
+        assert_eq!(s.config.appearance.light.preset, theme::PRESET_LOGO_700);
+        assert_eq!(s.config.appearance.dark.preset, theme::PRESET_CUSTOM);
+
+        // Font family & font size updates apply live to active_palette and persist.
+        s.set_appearance_font(theme::FontFamily::Mono);
+        s.set_appearance_font_size(theme::FontSize::Large);
+        let pal = s.active_palette(true);
+        assert_eq!(pal.typography.family, theme::FontFamily::Mono);
+        assert_eq!(pal.typography.size, theme::FontSize::Large);
+        let reloaded_font = Config::load_from(s.config.data_dir.clone());
+        assert_eq!(reloaded_font.appearance.font, theme::FontFamily::Mono);
+        assert_eq!(reloaded_font.appearance.font_size, theme::FontSize::Large);
     }
 }

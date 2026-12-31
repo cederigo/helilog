@@ -11,7 +11,7 @@ pub fn head_cell(p: &Palette, label: &str, width: Option<f32>) -> El {
         .h(48.0)
         .px(16.0)
         .center_y()
-        .child(text(label.to_uppercase()).font(TABLE_HEAD).color(p.muted_foreground));
+        .child(text(label.to_uppercase()).font(p.font(TABLE_HEAD)).color(p.muted_foreground));
     cell = match width {
         Some(w) => cell.w(w),
         None => cell.grow(1.0),

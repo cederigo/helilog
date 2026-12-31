@@ -9,7 +9,7 @@ use crate::format;
 use crate::state::State;
 
 use super::table::{hairline, head_cell};
-use super::theme::{BODY_MEDIUM, NUMBER, Palette, TABLE_HEAD};
+use super::theme::{BODY_MEDIUM, FontFamily, NUMBER, Palette, TABLE_HEAD};
 
 /// Fixed column widths in points (content + `px-4` padding, header included); the
 /// Model column (or Date column when Model is hidden) absorbs the remaining width.
@@ -18,6 +18,17 @@ const COL_DURATION: f32 = 115.0;
 const COL_RPM: f32 = 105.0;
 const COL_POWER: f32 = 115.0;
 const COL_CHARGE: f32 = 130.0;
+
+/// Scale fixed numeric/timestamp column widths for larger font sizes or wider
+/// monospace typefaces so cells never collide with the adjacent column.
+fn col_w(p: &Palette, base: f32) -> f32 {
+    let size_mult = p.typography.size.scale().max(1.0);
+    let mono_mult = match p.typography.family {
+        FontFamily::Mono | FontFamily::SystemMono => 1.15,
+        _ => 1.0,
+    };
+    (base * size_mult * mono_mult).round()
+}
 
 /// Display & interaction options for [`flight_table_with`].
 #[derive(Clone, Copy, Default)]
@@ -67,7 +78,7 @@ fn sortable_head_cell(
         .on_press(move |s: &mut State| s.toggle_flights_sort(column))
         .child(
             text(display)
-                .font(TABLE_HEAD)
+                .font(p.font(TABLE_HEAD))
                 .color(if is_active { p.foreground } else { p.muted_foreground }),
         );
     cell = match width {
@@ -92,7 +103,7 @@ fn data_row(p: &Palette, flight: &Flight, hide_model: bool) -> El {
         c
     };
 
-    let date_width = if hide_model { None } else { Some(COL_DATE) };
+    let date_width = if hide_model { None } else { Some(col_w(p, COL_DATE)) };
     let mut line = row()
         .key(format!("flight-row-{flight_id}"))
         .w_full()
@@ -112,27 +123,27 @@ fn data_row(p: &Palette, flight: &Flight, hide_model: bool) -> El {
             None,
             text(model_label)
                 .key(format!("flight-model-link-{flight_id}"))
-                .font(BODY_MEDIUM)
+                .font(p.font(BODY_MEDIUM))
                 .color(p.secondary)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.open_model_detail(model_id)),
         ));
     }
 
-    line.child(cell(Some(COL_DURATION), numeric(p, format::duration(flight.duration))))
-        .child(cell(Some(COL_RPM), muted_numeric(p, format::rpm(flight.max_rpm))))
-        .child(cell(Some(COL_POWER), muted_numeric(p, format::power(flight.max_power))))
-        .child(cell(Some(COL_CHARGE), muted_numeric(p, format::charge(flight.charge_used))))
+    line.child(cell(Some(col_w(p, COL_DURATION)), numeric(p, format::duration(flight.duration))))
+        .child(cell(Some(col_w(p, COL_RPM)), muted_numeric(p, format::rpm(flight.max_rpm))))
+        .child(cell(Some(col_w(p, COL_POWER)), muted_numeric(p, format::power(flight.max_power))))
+        .child(cell(Some(col_w(p, COL_CHARGE)), muted_numeric(p, format::charge(flight.charge_used))))
 }
 
 /// Foreground numeric cell text (`tabular-nums`).
 fn numeric(p: &Palette, value: String) -> El {
-    text(value).font(NUMBER).color(p.foreground)
+    text(value).font(p.font(NUMBER)).color(p.foreground)
 }
 
 /// Muted numeric cell text (`tabular-nums text-muted-foreground`).
 fn muted_numeric(p: &Palette, value: String) -> El {
-    text(value).font(NUMBER).color(p.muted_foreground)
+    text(value).font(p.font(NUMBER)).color(p.muted_foreground)
 }
 
 /// Default flight table (all columns, non-sortable — used on the Dashboard).
@@ -142,7 +153,7 @@ pub fn flight_table(p: &Palette, flights: &[Flight]) -> El {
 
 /// Configurable flight table supporting hidden model column and sortable Date/Duration headers.
 pub fn flight_table_with(p: &Palette, flights: &[Flight], opts: FlightTableOptions) -> El {
-    let date_width = if opts.hide_model { None } else { Some(COL_DATE) };
+    let date_width = if opts.hide_model { None } else { Some(col_w(p, COL_DATE)) };
     let mut header = row()
         .w_full()
         .child(sortable_head_cell(
@@ -159,13 +170,13 @@ pub fn flight_table_with(p: &Palette, flights: &[Flight], opts: FlightTableOptio
         .child(sortable_head_cell(
             p,
             "Duration",
-            Some(COL_DURATION),
+            Some(col_w(p, COL_DURATION)),
             FlightSortColumn::Duration,
             opts.sort,
         ))
-        .child(head_cell(p, "Max RPM", Some(COL_RPM)))
-        .child(head_cell(p, "Max Power", Some(COL_POWER)))
-        .child(head_cell(p, "Charge Used", Some(COL_CHARGE)));
+        .child(head_cell(p, "Max RPM", Some(col_w(p, COL_RPM))))
+        .child(head_cell(p, "Max Power", Some(col_w(p, COL_POWER))))
+        .child(head_cell(p, "Charge Used", Some(col_w(p, COL_CHARGE))));
 
     let mut table = col().w_full().child(header);
     for (i, flight) in flights.iter().enumerate() {

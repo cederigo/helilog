@@ -27,7 +27,7 @@ const BANNER_DATE: TextStyle = CAPTION.features("'tnum' 1");
 pub fn flight_detail_screen(s: &State, p: &Palette) -> El {
     match &s.flight_detail {
         FlightDetailLoad::Idle | FlightDetailLoad::Loading(_) => {
-            centered_note("Loading flight…", p.muted_foreground)
+            centered_note(p, "Loading flight…", p.muted_foreground)
         }
         FlightDetailLoad::Error(msg) => col()
             .w_full()
@@ -39,17 +39,17 @@ pub fn flight_detail_screen(s: &State, p: &Palette) -> El {
                         .on_press(|s: &mut State| s.flight_detail_back()),
                 ),
             )
-            .child(centered_note(&format!("Error: {msg}"), p.danger)),
+            .child(centered_note(p, &format!("Error: {msg}"), p.danger)),
         FlightDetailLoad::Ready(data) => flight_detail_ready(s, data, p),
     }
 }
 
-fn centered_note(message: &str, color: Color) -> El {
+fn centered_note(p: &Palette, message: &str, color: Color) -> El {
     row()
         .w_full()
         .py(48.0)
         .center()
-        .child(text(message.to_owned()).font(PARAGRAPH).color(color))
+        .child(text(message.to_owned()).font(p.font(PARAGRAPH)).color(color))
 }
 
 fn flight_detail_ready(s: &State, data: &FlightDetailData, p: &Palette) -> El {
@@ -103,13 +103,13 @@ fn hero_banner(data: &FlightDetailData, p: &Palette) -> El {
         .child(
             text(format!("Flight #{}", data.flight_number))
                 .key("flight-hero-title")
-                .font(HERO_TITLE)
+                .font(p.font(HERO_TITLE))
                 .color(title_color),
         )
         .child(
             text(format::flight_banner_timestamp(flight.date))
                 .key("flight-hero-date")
-                .font(BANNER_DATE)
+                .font(p.font(BANNER_DATE))
                 .color(date_color),
         );
 
@@ -258,9 +258,9 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         .fill(p.background)
         .border(1.0, picker_border)
         .radius(theme::RADIUS_CONTROL)
-        .child(text(selected_name).font(BODY).color(p.foreground))
+        .child(text(selected_name).font(p.font(BODY)).color(p.foreground))
         .child(spacer())
-        .child(text(chevron).font(CAPTION).color(p.muted_foreground));
+        .child(text(chevron).font(p.font(CAPTION)).color(p.muted_foreground));
 
     if can_pick {
         picker = picker
@@ -288,7 +288,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         .key("flight-drawer-model-section")
         .w_full()
         .gap(8.0)
-        .child(drawer_section_label("Assigned Model", p.muted_foreground))
+        .child(drawer_section_label(p, "Assigned Model", p.muted_foreground))
         .child(
             row()
                 .w_full()
@@ -299,7 +299,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         )
         .child(
             text("Reassign this flight if it was logged under a different model.")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .wrap(),
         );
@@ -308,7 +308,7 @@ fn drawer_model_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         section = section.child(
             text(err.clone())
                 .key("flight-reassign-error")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.danger)
                 .wrap(),
         );
@@ -358,10 +358,10 @@ pub fn flight_model_dropdown_overlay(s: &State, p: &Palette) -> Option<(El, El)>
                 .hover_fill(p.row_hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.set_flight_reassign_target(model_id))
-                .child(text(check).font(CAPTION).color(p.secondary).w(12.0))
+                .child(text(check).font(p.font(CAPTION)).color(p.secondary).w(12.0))
                 .child(
                     text(model.name.clone())
-                        .font(if selected { BODY_MEDIUM } else { BODY })
+                        .font(p.font(if selected { BODY_MEDIUM } else { BODY }))
                         .color(if selected { p.secondary } else { p.foreground }),
                 ),
         );
@@ -397,13 +397,14 @@ fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
                     .gap(8.0)
                     .child(el().size(7.0, 7.0).radius(4.0).fill(p.secondary))
                     .child(drawer_section_label(
+                        p,
                         "Merge With Previous Flight",
                         p.foreground,
                     )),
             )
             .child(
                 text("This looks like the second half of the previous flight (same battery, brief motor-off pause). Merge them into one flight?")
-                    .font(CAPTION)
+                    .font(p.font(CAPTION))
                     .color(p.muted_foreground)
                     .wrap(),
             );
@@ -439,10 +440,10 @@ fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         }
     } else {
         section = section
-            .child(drawer_section_label("Merge Flight", p.muted_foreground))
+            .child(drawer_section_label(p, "Merge Flight", p.muted_foreground))
             .child(
                 text("No preceding continuation flight detected.")
-                    .font(CAPTION)
+                    .font(p.font(CAPTION))
                     .color(p.muted_foreground)
                     .wrap(),
             );
@@ -452,7 +453,7 @@ fn drawer_merge_section(s: &State, data: &FlightDetailData, p: &Palette) -> El {
         section = section.child(
             text(err.clone())
                 .key("merge-error")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.danger)
                 .wrap(),
         );

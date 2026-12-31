@@ -62,7 +62,10 @@ impl TextInput {
     /// (`.w_full()`, `.w(96.0)`, etc.) to the returned [`El`].
     pub fn build(self, p: &Palette) -> El {
         let key = self.key;
-        let mut inner = self.inner.color(p.foreground);
+        let mut inner = self
+            .inner
+            .font(p.font(BODY.lh(18.0)))
+            .color(p.foreground);
         if let Some(placeholder) = self.placeholder {
             inner = inner.placeholder(placeholder, p.muted_foreground);
         }

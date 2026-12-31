@@ -25,8 +25,9 @@ files and model photos — no HTTP backend or separate server process is require
   - **Manual entry**: single-flight entry form.
   - Live event-driven import progress, cooperative **Stop**, **Resume** / **Re-import**, and
     two-step inline **Delete** in the history table.
-- **Settings**: Built-in dark and light helicopter livery themes with live previews, plus read-only
-  local storage path inspection.
+- **Settings**: Appearance settings (System / Light / Dark mode, per-mode presets, UI font family
+  & size, and custom Background / Card / Border / Foreground / Primary / Secondary color seeds with
+  optional surface derivation), plus read-only local storage path inspection.
 
 ## Data directory & DB isolation
 

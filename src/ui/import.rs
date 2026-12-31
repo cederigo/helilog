@@ -46,7 +46,7 @@ pub fn import_screen(s: &State, p: &Palette) -> El {
                 .key("import-back")
                 .on_press(|s: &mut State| s.import_back()),
         )
-        .child(text("Log flight").font(theme::H1).color(p.foreground));
+        .child(text("Log flight").font(p.font(theme::H1)).color(p.foreground));
 
     let body: El = match s.import_step {
         ImportStep::Chooser => chooser(s, p),
@@ -140,10 +140,10 @@ fn source_card(p: &Palette, title: &str, description: &str, on_select: Option<fn
                 .px(16.0)
                 .py(16.0)
                 .gap(8.0)
-                .child(text(title.to_owned()).font(BODY_BOLD).color(p.foreground))
+                .child(text(title.to_owned()).font(p.font(BODY_BOLD)).color(p.foreground))
                 .child(
                     text(description.to_owned())
-                        .font(CAPTION)
+                        .font(p.font(CAPTION))
                         .wrap()
                         .color(p.muted_foreground),
                 ),
@@ -188,7 +188,7 @@ fn import_rules_card(s: &State, p: &Palette) -> Option<El> {
         ));
     }
     let summary = text(summary_parts.join(" · "))
-        .font(CAPTION)
+        .font(p.font(CAPTION))
         .color(p.muted_foreground);
 
     const COL_INCOMING: f32 = 240.0;
@@ -228,11 +228,11 @@ fn import_rule_row(
         (Some(model_id), Some(model_name)) => row()
             .center_y()
             .gap(6.0)
-            .child(text("→").font(CAPTION).color(p.muted_foreground))
+            .child(text("→").font(p.font(CAPTION)).color(p.muted_foreground))
             .child(
                 text(model_name.clone())
                     .key(format!("rule-model-link-{rule_id}"))
-                    .font(BODY_MEDIUM)
+                    .font(p.font(BODY_MEDIUM))
                     .color(p.secondary)
                     .cursor(Cursor::Pointer)
                     .on_press(move |s: &mut State| s.open_model_detail(model_id)),
@@ -262,7 +262,7 @@ fn import_rule_row(
                 .px(16.0)
                 .py(12.0)
                 .center_y()
-                .child(text(rule.source_name.clone()).font(BODY).color(p.foreground)),
+                .child(text(rule.source_name.clone()).font(p.font(BODY)).color(p.foreground)),
         )
         .child(
             row()
@@ -281,7 +281,7 @@ fn import_rule_row(
                 .center_y()
                 .justify_end()
                 .child(
-                    text_link(action_label, action_color, enabled, move |s: &mut State| {
+                    text_link(p, action_label, action_color, enabled, move |s: &mut State| {
                         s.remove_import_rule(rule_id)
                     })
                     .key(format!("rule-remove-{rule_id}")),
@@ -365,7 +365,7 @@ fn history_row(s: &State, p: &Palette, record: &ImportRecord) -> El {
             "date",
             Some(COL_DATE),
             text(format::timestamp(record.created_at))
-                .font(NUMBER)
+                .font(p.font(NUMBER))
                 .color(p.foreground),
         ));
 
@@ -457,7 +457,7 @@ fn status_content(
     status = status.child(badge(p, label, tone).key("status-badge"));
     status = status.child(
         text(message.to_owned())
-            .font(BODY)
+            .font(p.font(BODY))
             .color(p.muted_foreground)
             .min_w(0.0)
             .wrap()
@@ -465,13 +465,13 @@ fn status_content(
     );
     if let Some(progress) = progress {
         status = status
-            .child(text(progress).font(NUMBER).color(p.muted_foreground).key("status-progress"));
+            .child(text(progress).font(p.font(NUMBER)).color(p.muted_foreground).key("status-progress"));
     }
     status
 }
 
 fn count_cell(p: &Palette, count: i64) -> El {
-    text(count.to_string()).font(NUMBER).color(p.foreground)
+    text(count.to_string()).font(p.font(NUMBER)).color(p.foreground)
 }
 
 /// Inline expandable list of non-fatal parser warnings rendered beneath an import row.
@@ -483,10 +483,10 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .key(format!("warning-{import_id}-{i}"))
                 .w_full()
                 .gap(8.0)
-                .child(text("•").font(CAPTION).color(p.primary_text))
+                .child(text("•").font(p.font(CAPTION)).color(p.primary_text))
                 .child(
                     text(warning.clone())
-                        .font(CAPTION)
+                        .font(p.font(CAPTION))
                         .color(p.muted_foreground)
                         .grow(1.0)
                         .min_w(0.0)
@@ -508,7 +508,7 @@ fn warnings_panel(p: &Palette, import_id: i64, warnings: &[String]) -> El {
                 .radius(theme::RADIUS_CONTROL)
                 .fill(p.background)
                 .border(1.0, p.primary_text.alpha(0.35))
-                .child(text("WARNINGS").font(SECTION).color(p.primary_text))
+                .child(text("WARNINGS").font(p.font(SECTION)).color(p.primary_text))
                 .child(items),
         )
 }
@@ -551,6 +551,7 @@ fn history_actions(
             .gap(12.0)
             .child(
                 text_link(
+                    p,
                     "Confirm delete",
                     p.danger,
                     true,
@@ -559,7 +560,7 @@ fn history_actions(
                 .key(format!("history-confirm-delete-{id}")),
             )
             .child(
-                text_link("Cancel", p.muted_foreground, true, |s: &mut State| {
+                text_link(p, "Cancel", p.muted_foreground, true, |s: &mut State| {
                     s.pending_delete = None;
                 })
                 .key(format!("history-cancel-delete-{id}")),
@@ -583,13 +584,14 @@ fn history_actions(
     match record.status {
         ImportStatus::Running => {
             actions = actions.child(
-                text_link("Stop", p.danger, true, move |s: &mut State| s.stop_import(id))
+                text_link(p, "Stop", p.danger, true, move |s: &mut State| s.stop_import(id))
                     .key(format!("history-stop-{id}")),
             );
         }
         ImportStatus::Stopped | ImportStatus::Error => {
             actions = actions.child(
                 text_link(
+                    p,
                     "Resume",
                     p.foreground,
                     can_restart,
@@ -607,6 +609,7 @@ fn history_actions(
             );
             actions = actions.child(
                 text_link(
+                    p,
                     "Delete",
                     p.danger,
                     can_delete,
@@ -618,6 +621,7 @@ fn history_actions(
         ImportStatus::Complete => {
             actions = actions.child(
                 text_link(
+                    p,
                     "Re-import",
                     p.foreground,
                     can_restart,
@@ -633,6 +637,7 @@ fn history_actions(
             );
             actions = actions.child(
                 text_link(
+                    p,
                     "Delete",
                     p.danger,
                     can_delete,
@@ -648,13 +653,14 @@ fn history_actions(
 /// A small caption-sized pressable text link; disabled links dim and drop the
 /// pointer cursor without keeping a handler.
 fn text_link(
+    p: &Palette,
     label: &str,
     color: Color,
     enabled: bool,
     f: impl Fn(&mut State) + 'static,
 ) -> El {
     let mut link = text(label.to_owned())
-        .font(CAPTION)
+        .font(p.font(CAPTION))
         .color(if enabled { color } else { color.alpha(0.4) })
         .cursor(if enabled { Cursor::Pointer } else { Cursor::Default });
     if enabled {
@@ -701,7 +707,7 @@ fn badge(p: &Palette, label: &str, tone: BadgeTone) -> El {
         .py(2.0)
         .radius(theme::RADIUS_CONTROL)
         .border(1.0, border)
-        .child(text(label.to_owned()).font(BADGE).color(fg))
+        .child(text(label.to_owned()).font(p.font(BADGE)).color(fg))
 }
 
 /// The web's `Alert`: a rounded bordered box with an optional bold title over
@@ -717,13 +723,13 @@ fn alert(p: &Palette, title: Option<&str>, body: &str, destructive: bool) -> El 
     if let Some(title) = title {
         box_ = box_.child(
             text(title.to_owned())
-                .font(BODY_BOLD)
+                .font(p.font(BODY_BOLD))
                 .color(if destructive { p.danger } else { p.foreground }),
         );
     }
     box_ = box_.child(
         text(body.to_owned())
-            .font(BODY)
+            .font(p.font(BODY))
             .color(if destructive { p.danger } else { p.muted_foreground }),
     );
     box_
@@ -770,16 +776,16 @@ fn manual_form(s: &State, p: &Palette) -> El {
         .gap(8.0)
         .center_y()
         .child(minutes)
-        .child(text("min").font(BODY).color(p.muted_foreground))
+        .child(text("min").font(p.font(BODY)).color(p.muted_foreground))
         .child(seconds)
-        .child(text("sec").font(BODY).color(p.muted_foreground));
+        .child(text("sec").font(p.font(BODY)).color(p.muted_foreground));
 
     let mut form = col()
         .w_full()
         .gap(theme::GAP)
         .child(
             text("Log a flight manually")
-                .font(H2)
+                .font(p.font(H2))
                 .color(p.foreground)
                 .key("form-title"),
         );
@@ -835,12 +841,12 @@ fn field(p: &Palette, label: &str, control: El, hint: Option<&str>) -> El {
     let mut column = col()
         .w_full()
         .gap(6.0)
-        .child(text(label.to_owned()).font(BODY_MEDIUM).color(p.foreground))
+        .child(text(label.to_owned()).font(p.font(BODY_MEDIUM)).color(p.foreground))
         .child(control);
     if let Some(hint) = hint {
         column = column.child(
             text(hint.to_owned())
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .mt(4.0),
         );
@@ -873,7 +879,7 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         .on_drop_hover(|s: &mut State, over, _tx| s.edgetx_hover = over)
         .child(
             text("Drop CSV files or a logs folder here")
-                .font(BODY)
+                .font(p.font(BODY))
                 .color(p.muted_foreground),
         )
         .child(
@@ -921,7 +927,7 @@ fn edgetx_form(s: &State, p: &Palette) -> El {
         .gap(theme::GAP)
         .child(
             text("Import EdgeTX logs")
-                .font(H2)
+                .font(p.font(H2))
                 .color(p.foreground)
                 .key("form-title"),
         );
@@ -1038,12 +1044,12 @@ fn edgetx_selection_section(s: &State, p: &Palette) -> El {
         .gap(8.0)
         .child(
             text(summary_text)
-                .font(SECTION)
+                .font(p.font(SECTION))
                 .color(p.muted_foreground),
         )
         .child(
             text("Clear all")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .cursor(Cursor::Pointer)
                 .hover_fill(p.row_hover)
@@ -1099,13 +1105,13 @@ fn edgetx_selection_section(s: &State, p: &Palette) -> El {
                         .radius(4.0)
                         .fill(box_fill)
                         .border(1.0, box_border)
-                        .child(text(mark).font(BADGE).color(p.background)),
+                        .child(text(mark).font(p.font(BADGE)).color(p.background)),
                 )
                 .child(
                     text(format!(
                         "Include already-imported files ({imported_count})"
                     ))
-                    .font(CAPTION)
+                    .font(p.font(CAPTION))
                     .color(p.foreground),
                 ),
         );
@@ -1157,7 +1163,7 @@ fn edgetx_selection_section(s: &State, p: &Palette) -> El {
                     .gap(8.0)
                     .child(
                         text(name)
-                            .font(BODY)
+                            .font(p.font(BODY))
                             .color(if primary { p.foreground } else { p.muted_foreground })
                             .grow(1.0)
                             .min_w(0.0),
@@ -1167,7 +1173,7 @@ fn edgetx_selection_section(s: &State, p: &Palette) -> El {
                 }
                 row_el = row_el.child(
                     text("×")
-                        .font(BODY)
+                        .font(p.font(BODY))
                         .color(p.muted_foreground)
                         .cursor(Cursor::Pointer)
                         .hover_fill(p.row_hover)
@@ -1231,7 +1237,7 @@ fn vbar_form(s: &State, p: &Palette) -> El {
             "Your credentials are sent once to vstabi.info to download your flights and are not stored."
                 .to_owned(),
         )
-        .font(CAPTION)
+        .font(p.font(CAPTION))
         .color(p.muted_foreground),
     );
 
@@ -1244,7 +1250,7 @@ fn vbar_form(s: &State, p: &Palette) -> El {
             } else {
                 "Import from VBar Cloud"
             })
-            .font(H2)
+            .font(p.font(H2))
             .color(p.foreground)
             .key("form-title"),
         );

@@ -23,11 +23,15 @@ use crate::ui::model_detail::{
 };
 use crate::ui::nav::sidebar;
 use crate::ui::notifications::notification_rail;
-use crate::ui::settings::settings_screen;
+use crate::ui::settings::{
+    settings_color_picker_overlay, settings_font_dropdown_overlay, settings_preset_dropdown_overlay,
+    settings_screen,
+};
 use crate::ui::theme::{self, BODY_MEDIUM, CAPTION, H1, PARAGRAPH, Palette, SECTION};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let p = s.active_palette();
+    let system_dark = cx.system_dark();
+    let p = s.active_palette(system_dark);
     // Keep Rune's own-frame window controls (minimize/maximize/close) legible across
     // both dark and light HeliLog themes whenever the user switches appearance.
     cx.caption_color(p.foreground);
@@ -83,7 +87,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .px(24.0)
                             .pt(content_top_pad)
                             .pb(32.0 + bottom)
-                            .child(screen(s, &p)),
+                            .child(screen(s, &p, system_dark)),
                     ),
             ),
     );
@@ -112,6 +116,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some((backdrop, menu)) = model_delete_target_dropdown_overlay(s, &p) {
         root = root.child(backdrop).child(menu);
     }
+    if let Some((backdrop, menu)) = settings_preset_dropdown_overlay(s, &p, system_dark) {
+        root = root.child(backdrop).child(menu);
+    }
+    if let Some((backdrop, menu)) = settings_font_dropdown_overlay(s, &p) {
+        root = root.child(backdrop).child(menu);
+    }
+    if let Some((backdrop, picker)) = settings_color_picker_overlay(s, &p, system_dark) {
+        root = root.child(backdrop).child(picker);
+    }
     if let Some(lightbox) = model_photo_lightbox_overlay(s, &p) {
         root = root.child(lightbox);
     }
@@ -119,14 +132,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     root
 }
 
-fn screen(s: &State, p: &Palette) -> El {
+fn screen(s: &State, p: &Palette, system_dark: bool) -> El {
     match s.route {
         Route::Dashboard => dashboard(s, p).key("screen-dashboard"),
         Route::Flights => flights_list_screen(s, p).key("screen-flights"),
         Route::FlightDetail(id) => flight_detail_screen(s, p).key(format!("screen-flight-{id}")),
         Route::ModelDetail(id) => model_detail_screen(s, p).key(format!("screen-model-{id}")),
         Route::Import => import_screen(s, p).key("screen-import"),
-        Route::Settings => settings_screen(s, p).key("screen-settings"),
+        Route::Settings => settings_screen(s, p, system_dark).key("screen-settings"),
         _ => placeholder(s, p).key("screen-placeholder"),
     }
 }
@@ -140,16 +153,16 @@ fn dashboard(s: &State, p: &Palette) -> El {
         .w_full()
         .mb(28.0)
         .center_y()
-        .child(text("Activity").font(H1).color(p.foreground));
+        .child(text("Activity").font(p.font(H1)).color(p.foreground));
 
     let body: El = match &s.dashboard {
         DashboardLoad::Idle | DashboardLoad::Loading => {
-            centered_note("Loading activity…", p.muted_foreground)
+            centered_note(p, "Loading activity…", p.muted_foreground)
         }
         DashboardLoad::Error(msg) => col()
             .w_full()
             .gap(12.0)
-            .child(centered_note(&format!("Error: {msg}"), p.danger))
+            .child(centered_note(p, &format!("Error: {msg}"), p.danger))
             .child(
                 button(p, "Retry", Variant::Outline)
                     .on_press(|s: &mut State| s.refresh_dashboard()),
@@ -161,12 +174,12 @@ fn dashboard(s: &State, p: &Palette) -> El {
 }
 
 /// `py-12 text-center` paragraph used by the web's loading/error states.
-fn centered_note(message: &str, color: rune::Color) -> El {
+fn centered_note(p: &Palette, message: &str, color: rune::Color) -> El {
     row()
         .w_full()
         .py(48.0)
         .center()
-        .child(text(message.to_owned()).font(PARAGRAPH).color(color))
+        .child(text(message.to_owned()).font(p.font(PARAGRAPH)).color(color))
 }
 
 fn dashboard_ready(s: &State, data: &DashboardData, p: &Palette) -> El {
@@ -222,7 +235,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
                 .center()
                 .child(
                     text("Loading flights…")
-                        .font(theme::BODY)
+                        .font(p.font(theme::BODY))
                         .color(p.muted_foreground),
                 ),
         ),
@@ -232,7 +245,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
                 .w_full()
                 .py(32.0)
                 .center()
-                .child(text(format!("Error: {msg}")).font(theme::BODY).color(p.danger)),
+                .child(text(format!("Error: {msg}")).font(p.font(theme::BODY)).color(p.danger)),
         ),
         DayFlightsLoad::Ready(date, flights) => {
             if flights.is_empty() {
@@ -247,7 +260,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
                                 "No flights logged on {}",
                                 format::naive_date_long(*date)
                             ))
-                            .font(theme::BODY)
+                            .font(p.font(theme::BODY))
                             .color(p.muted_foreground),
                         ),
                 )
@@ -270,7 +283,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
                 .center()
                 .child(
                     text("No flights logged yet")
-                        .font(theme::BODY)
+                        .font(p.font(theme::BODY))
                         .color(p.muted_foreground),
                 ),
         ),
@@ -281,7 +294,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
         actions = actions.child(
             text("Latest")
                 .key("jump-latest-day")
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.secondary)
                 .cursor(rune::Cursor::Pointer)
                 .on_press(|s: &mut State| s.select_latest_activity_day()),
@@ -290,7 +303,7 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
     actions = actions.child(
         text("View All")
             .key("view-all-flights")
-            .font(CAPTION)
+            .font(p.font(CAPTION))
             .color(p.secondary)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut State| s.open_flights()),
@@ -303,11 +316,11 @@ fn selected_day_flights_card(s: &State, data: &DashboardData, p: &Palette) -> El
         .pb(8.0)
         .center_y()
         .gap(12.0)
-        .child(text(title).font(SECTION).color(p.muted_foreground));
+        .child(text(title).font(p.font(SECTION)).color(p.muted_foreground));
     if let Some(caption) = summary_caption {
         header = header.child(
             text(caption)
-                .font(BODY_MEDIUM.features("'tnum' 1"))
+                .font(p.font(BODY_MEDIUM.features("'tnum' 1")))
                 .color(p.foreground),
         );
     }
@@ -324,10 +337,10 @@ fn placeholder(s: &State, p: &Palette) -> El {
     col()
         .grow(1.0)
         .gap(12.0)
-        .child(text(s.route.title()).font(H1).color(p.foreground))
+        .child(text(s.route.title()).font(p.font(H1)).color(p.foreground))
         .child(
             text("This screen is not implemented yet.")
-                .font(theme::BODY)
+                .font(p.font(theme::BODY))
                 .color(p.muted_foreground),
         )
         .child(

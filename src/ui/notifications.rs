@@ -46,12 +46,12 @@ fn banner_strip(p: &Palette, banner: NotificationBanner) -> El {
         .radius(theme::RADIUS_CONTROL)
         .border(1.0, accent.alpha(0.6))
         .fill(accent.alpha(0.12))
-        .child(text(banner.badge).font(BANNER_BADGE).color(accent));
+        .child(text(banner.badge).font(p.font(BANNER_BADGE)).color(accent));
 
     let mut message_col = col().key("message").grow(1.0).min_w(0.0).gap(2.0);
     let mut headline = row().w_full().min_w(0.0).center_y().gap(10.0).child(
         text(banner.title)
-            .font(BODY_MEDIUM)
+            .font(p.font(BODY_MEDIUM))
             .color(p.foreground)
             .min_w(0.0)
             .wrap()
@@ -67,7 +67,7 @@ fn banner_strip(p: &Palette, banner: NotificationBanner) -> El {
     if let Some(detail) = banner.detail {
         message_col = message_col.child(
             text(detail)
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground)
                 .min_w(0.0)
                 .wrap()
@@ -93,7 +93,7 @@ fn banner_strip(p: &Palette, banner: NotificationBanner) -> El {
                 .on_press(move |s: &mut State| {
                     s.handle_notification_action(dismiss_action.clone());
                 })
-                .child(text("×").font(BODY_MEDIUM).color(p.muted_foreground)),
+                .child(text("×").font(p.font(BODY_MEDIUM)).color(p.muted_foreground)),
         );
     }
 
@@ -152,7 +152,7 @@ fn progress_indicator(p: &Palette, accent: Color, done: i64, total: i64) -> El {
         .child(track)
         .child(
             text(format!("{done}/{total}"))
-                .font(PROGRESS_NUM)
+                .font(p.font(PROGRESS_NUM))
                 .color(p.muted_foreground),
         )
 }
@@ -186,7 +186,7 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
             .center()
             .radius(theme::RADIUS_CONTROL)
             .fill(fill)
-            .child(text(label).font(BUTTON).color(fg));
+            .child(text(label).font(p.font(BUTTON)).color(fg));
         if let Some(border_color) = border {
             btn = btn.border(1.0, border_color);
         }
@@ -217,7 +217,7 @@ fn banner_action_button(p: &Palette, item: BannerAction, idx: usize) -> El {
         .hover_fill(hover)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| s.handle_notification_action(action.clone()))
-        .child(text(label).font(BUTTON).color(fg));
+        .child(text(label).font(p.font(BUTTON)).color(fg));
     if let Some(border_color) = border {
         btn = btn.border(1.0, border_color);
     }

@@ -20,12 +20,12 @@ const MODEL_FILTER_KEY: &str = "flights-model-filter";
 pub fn flights_list_screen(s: &State, p: &Palette) -> El {
     match &s.flights_list {
         FlightsListLoad::Idle | FlightsListLoad::Loading => {
-            centered_note("Loading flights…", p.muted_foreground)
+            centered_note(p, "Loading flights…", p.muted_foreground)
         }
         FlightsListLoad::Error(msg) => col()
             .w_full()
             .gap(12.0)
-            .child(centered_note(&format!("Error: {msg}"), p.danger))
+            .child(centered_note(p, &format!("Error: {msg}"), p.danger))
             .child(
                 row().w_full().center().child(
                     button(p, "Retry", Variant::Outline)
@@ -110,23 +110,23 @@ fn model_option_row(
         .on_press(move |s: &mut State| s.set_flights_model_filter(model_id))
         .child(
             text(check)
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.secondary)
                 .w(12.0),
         )
         .child(
             text(label.to_owned())
-                .font(if selected { BODY_MEDIUM } else { BODY })
+                .font(p.font(if selected { BODY_MEDIUM } else { BODY }))
                 .color(if selected { p.secondary } else { p.foreground }),
         )
 }
 
-fn centered_note(message: &str, color: rune::Color) -> El {
+fn centered_note(p: &Palette, message: &str, color: rune::Color) -> El {
     row()
         .w_full()
         .py(48.0)
         .center()
-        .child(text(message.to_owned()).font(PARAGRAPH).color(color))
+        .child(text(message.to_owned()).font(p.font(PARAGRAPH)).color(color))
 }
 
 fn flights_list_ready(s: &State, data: &FlightsListData, p: &Palette) -> El {
@@ -145,10 +145,10 @@ fn flights_list_ready(s: &State, data: &FlightsListData, p: &Palette) -> El {
         .mb(24.0)
         .center_y()
         .justify_between()
-        .child(text("Flights").font(H1).color(p.foreground))
+        .child(text("Flights").font(p.font(H1)).color(p.foreground))
         .child(
             text(count_label)
-                .font(BODY)
+                .font(p.font(BODY))
                 .color(p.muted_foreground)
                 .key("flights-total-count"),
         );
@@ -243,9 +243,9 @@ fn model_filter_picker(s: &State, models: &[ModelRef], p: &Palette) -> El {
         .on_press(|s: &mut State| {
             s.flights_model_menu_open = !s.flights_model_menu_open;
         })
-        .child(text(selected_label).font(BODY).color(p.foreground))
+        .child(text(selected_label).font(p.font(BODY)).color(p.foreground))
         .child(spacer())
-        .child(text(chevron).font(CAPTION).color(p.muted_foreground))
+        .child(text(chevron).font(p.font(CAPTION)).color(p.muted_foreground))
 }
 
 fn empty_state(p: &Palette, has_filters: bool) -> El {
@@ -253,14 +253,14 @@ fn empty_state(p: &Palette, has_filters: bool) -> El {
     if has_filters {
         inner = inner.child(
             text("No flights match your filters")
-                .font(BODY)
+                .font(p.font(BODY))
                 .color(p.muted_foreground),
         );
     } else {
         inner = inner
             .child(
                 text("No flights logged yet")
-                    .font(BODY)
+                    .font(p.font(BODY))
                     .color(p.muted_foreground),
             )
             .child(
@@ -297,7 +297,7 @@ fn pagination_bar(p: &Palette, page: i64, total_pages: i64) -> El {
         .justify_between()
         .child(
             text(format!("Page {page} of {total_pages}"))
-                .font(CAPTION)
+                .font(p.font(CAPTION))
                 .color(p.muted_foreground),
         )
         .child(row().gap(8.0).child(prev_btn).child(next_btn))

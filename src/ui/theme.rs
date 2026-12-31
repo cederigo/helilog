@@ -1,25 +1,234 @@
-//! HeliLog theme system: every theme is defined by a minimal [`ThemeSpec`] —
-//! surface polarity (`Dark` / `Light`) plus two brand colors (`primary` and
-//! `secondary`). [`Palette`] exposes 12 core semantic colors plus small helper
-//! methods for single-purpose derived tones (heatmap ramp, streak tint, scrims).
+//! HeliLog appearance & theme system: every theme is defined by a [`ThemeSpec`] —
+//! surface polarity (`Dark` / `Light`) plus four color seeds (`background`,
+//! `foreground`, `primary`, `secondary`). [`Palette`] exposes 12 core semantic
+//! colors plus small helper methods for single-purpose derived tones (heatmap
+//! ramp, streak tint, scrims).
 
-use rune::Color;
-use rune::tok::TextStyle;
+use rune::{Color, ColorScheme};
+use rune::tok::{Family, TextStyle};
+use serde::{Deserialize, Serialize};
 
-/// Default built-in theme ID (Mikado Logo 700 neon-yellow / sky blue / carbon black).
-pub const DEFAULT_THEME_ID: &str = "logo-700-dark";
-pub const THEME_LOGO_700_LIGHT_ID: &str = "logo-700-light";
-pub const THEME_GOOSKY_DARK_ID: &str = "goosky-dark";
-pub const THEME_GOOSKY_LIGHT_ID: &str = "goosky-light";
+/// Paired built-in preset IDs (each preset defines both Dark and Light seeds).
+pub const PRESET_LOGO_700: &str = "logo-700";
+pub const PRESET_GOOSKY: &str = "goosky";
+pub const PRESET_CUSTOM: &str = "custom";
+pub const DEFAULT_PRESET_ID: &str = PRESET_LOGO_700;
 
-/// Surface polarity of a theme.
+/// User-selected appearance mode persisted in `config.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceMode {
+    System,
+    Light,
+    #[default]
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Resolve this preference against the OS dark-mode flag.
+    pub const fn resolve(self, system_dark: bool) -> ThemeMode {
+        match self {
+            Self::Dark => ThemeMode::Dark,
+            Self::Light => ThemeMode::Light,
+            Self::System => {
+                if system_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+        }
+    }
+
+    /// Map to Rune's window/app [`ColorScheme`] for native window chrome.
+    pub const fn to_color_scheme(self) -> ColorScheme {
+        match self {
+            Self::System => ColorScheme::System,
+            Self::Light => ColorScheme::Light,
+            Self::Dark => ColorScheme::Dark,
+        }
+    }
+}
+
+/// User-selected UI typeface family persisted in `config.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FontFamily {
+    /// Bundled Inter sans-serif (default).
+    #[default]
+    Inter,
+    /// Native OS sans-serif UI stack (falls back to Inter if unavailable).
+    System,
+    /// Bundled IBM Plex Mono monospace.
+    Mono,
+    /// Native OS monospaced UI font (`Family::SystemMono`).
+    SystemMono,
+    /// Cross-platform serif stack.
+    Serif,
+}
+
+impl FontFamily {
+    pub const ALL: [Self; 5] = [
+        Self::Inter,
+        Self::System,
+        Self::Mono,
+        Self::SystemMono,
+        Self::Serif,
+    ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Inter => "inter",
+            Self::System => "system",
+            Self::Mono => "mono",
+            Self::SystemMono => "system-mono",
+            Self::Serif => "serif",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inter => "Inter",
+            Self::System => "System",
+            Self::Mono => "IBM Plex Mono",
+            Self::SystemMono => "System Mono",
+            Self::Serif => "Serif",
+        }
+    }
+
+    pub const fn to_rune_family(self) -> Family {
+        match self {
+            Self::Inter => Family::Sans,
+            Self::System => Family::Named(
+                "Segoe UI, -apple-system, BlinkMacSystemFont, Ubuntu, Noto Sans, Liberation Sans, DejaVu Sans",
+            ),
+            Self::Mono => Family::Mono,
+            Self::SystemMono => Family::SystemMono,
+            Self::Serif => Family::Named(
+                "Georgia, Cambria, Times New Roman, Noto Serif, Liberation Serif, DejaVu Serif",
+            ),
+        }
+    }
+}
+
+/// User-selected UI font size preset persisted in `config.toml`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSize {
+    Small,
+    #[default]
+    Default,
+    Large,
+    Xl,
+}
+
+impl FontSize {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Default, Self::Large, Self::Xl];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Default => "default",
+            Self::Large => "large",
+            Self::Xl => "xl",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Small",
+            Self::Default => "Default",
+            Self::Large => "Large",
+            Self::Xl => "XL",
+        }
+    }
+
+    /// Scale multiplier applied to base [`TextStyle`] sizes, line heights, and tracking.
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.90,
+            Self::Default => 1.00,
+            Self::Large => 1.12,
+            Self::Xl => 1.22,
+        }
+    }
+}
+
+/// Active typography preferences attached to [`Palette`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Typography {
+    pub family: FontFamily,
+    pub size: FontSize,
+}
+
+impl Typography {
+    pub const fn new(family: FontFamily, size: FontSize) -> Self {
+        Self { family, size }
+    }
+
+    /// Apply the active typeface and scale multiplier to a base [`TextStyle`].
+    pub const fn apply(self, base: TextStyle) -> TextStyle {
+        let scale = self.size.scale();
+        TextStyle {
+            size: base.size * scale,
+            line_height: if base.line_height > 0.0 {
+                base.line_height * scale
+            } else {
+                0.0
+            },
+            tracking: base.tracking * scale,
+            family: self.family.to_rune_family(),
+            ..base
+        }
+    }
+}
+
+/// Resolved surface polarity of a rendered frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
     Light,
 }
 
-/// 8-bit sRGB color triplet used as the compact input to [`ThemeSpec`].
+impl ThemeMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::Light)
+    }
+}
+
+/// 8-bit sRGB color triplet used as the compact input to [`ThemeSeeds`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
@@ -34,6 +243,46 @@ impl Rgb {
 
     pub fn to_color(self) -> Color {
         Color::srgb_u8(self.r, self.g, self.b)
+    }
+
+    /// Parse `#rrggbb`, `rrggbb`, `#rgb`, or `rgb` (case-insensitive).
+    pub fn from_hex(input: &str) -> Option<Self> {
+        let s = input.trim();
+        let hex = s.strip_prefix('#').unwrap_or(s);
+        if !hex.is_ascii() {
+            return None;
+        }
+        match hex.len() {
+            3 => {
+                let bytes = hex.as_bytes();
+                let expand = |b: u8| -> Option<u8> {
+                    let v = match b {
+                        b'0'..=b'9' => b - b'0',
+                        b'a'..=b'f' => 10 + (b - b'a'),
+                        b'A'..=b'F' => 10 + (b - b'A'),
+                        _ => return None,
+                    };
+                    Some(v * 17)
+                };
+                Some(Self::new(
+                    expand(bytes[0])?,
+                    expand(bytes[1])?,
+                    expand(bytes[2])?,
+                ))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Self::new(r, g, b))
+            }
+            _ => None,
+        }
+    }
+
+    /// Format as canonical lowercase `#rrggbb`.
+    pub fn to_hex(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
 
     /// Relative luminance per WCAG 2.1 (`0.0` = black, `1.0` = white).
@@ -65,7 +314,11 @@ impl Rgb {
                 .round()
                 .clamp(0.0, 255.0) as u8
         };
-        Self::new(mix(self.r, other.r), mix(self.g, other.g), mix(self.b, other.b))
+        Self::new(
+            mix(self.r, other.r),
+            mix(self.g, other.g),
+            mix(self.b, other.b),
+        )
     }
 
     /// Convert to HSL `(h in 0..360, s in 0..=1, l in 0..=1)`.
@@ -105,7 +358,11 @@ impl Rgb {
             let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
             return Self::new(v, v, v);
         }
-        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+        let q = if l < 0.5 {
+            l * (1.0 + s)
+        } else {
+            l + s - l * s
+        };
         let p = 2.0 * l - q;
         let hue_to_rgb = |mut t: f64| -> f64 {
             if t < 0.0 {
@@ -131,75 +388,354 @@ impl Rgb {
             to_u8(hue_to_rgb(h - 1.0 / 3.0)),
         )
     }
-}
 
-/// Minimal theme definition: surface polarity plus two main brand colors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ThemeSpec {
-    pub mode: ThemeMode,
-    /// Primary brand color: primary buttons, wordmark, active streak, `COVER` badge,
-    /// and the Flight Activity heatmap ramp.
-    pub primary: Rgb,
-    /// Secondary structural accent: stat card top stripes, clickable links, focus
-    /// rings, active borders, checkboxes, and the telemetry zoom slider.
-    pub secondary: Rgb,
-}
-
-impl ThemeSpec {
-    pub const fn new(mode: ThemeMode, primary: Rgb, secondary: Rgb) -> Self {
-        Self { mode, primary, secondary }
+    /// Convert to HSV `(h in 0..360, s in 0..=1, v in 0..=1)` for 2D color pickers.
+    pub fn to_hsv(self) -> (f64, f64, f64) {
+        let r = self.r as f64 / 255.0;
+        let g = self.g as f64 / 255.0;
+        let b = self.b as f64 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let v = max;
+        let s = if max < 1e-9 { 0.0 } else { d / max };
+        let h = if d < 1e-9 {
+            0.0
+        } else if (max - r).abs() < 1e-9 {
+            60.0 * (((g - b) / d).rem_euclid(6.0))
+        } else if (max - g).abs() < 1e-9 {
+            60.0 * ((b - r) / d + 2.0)
+        } else {
+            60.0 * ((r - g) / d + 4.0)
+        };
+        (h.rem_euclid(360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
     }
 
-    /// Derive the complete, contrast-safe [`Palette`] from this minimal spec.
-    pub fn to_palette(self) -> Palette {
-        let is_light = self.mode == ThemeMode::Light;
-        let (bg, card, border, fg, muted_fg, row_hover, danger) = neutral_tokens(self.mode);
+    /// Convert from HSV `(h in degrees, s in 0..=1, v in 0..=1)`.
+    pub fn from_hsv(h: f64, s: f64, v: f64) -> Self {
+        let h = h.rem_euclid(360.0);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let c = v * s;
+        let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+        let m = v - c;
+        let (r1, g1, b1) = if h < 60.0 {
+            (c, x, 0.0)
+        } else if h < 120.0 {
+            (x, c, 0.0)
+        } else if h < 180.0 {
+            (0.0, c, x)
+        } else if h < 240.0 {
+            (0.0, x, c)
+        } else if h < 300.0 {
+            (x, 0.0, c)
+        } else {
+            (c, 0.0, x)
+        };
+        let to_u8 = |val: f64| ((val + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+        Self::new(to_u8(r1), to_u8(g1), to_u8(b1))
+    }
+}
 
-        let primary_fg = contrasting_foreground(self.primary);
-        let text_seed = light_text_accent_seed(self.primary, self.secondary, is_light);
-        let primary_text = derive_surface_accent(text_seed, card, is_light, 4.8);
-        let secondary = derive_surface_accent(self.secondary, card, is_light, 4.6);
-        let button_hover = derive_hover_accent(secondary, card, fg, is_light);
+/// Identifies one of the six editable theme color seeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SeedSlot {
+    Background,
+    Card,
+    Border,
+    Foreground,
+    Primary,
+    Secondary,
+}
 
-        Palette {
-            spec: self,
-            background: bg.to_color(),
-            card: card.to_color(),
-            border: border.to_color(),
-            foreground: fg.to_color(),
-            muted_foreground: muted_fg.to_color(),
-            row_hover: row_hover.to_color(),
-            primary: self.primary.to_color(),
-            primary_foreground: primary_fg.to_color(),
-            primary_text: primary_text.to_color(),
-            secondary: secondary.to_color(),
-            button_hover: button_hover.to_color(),
-            danger: danger.to_color(),
+impl SeedSlot {
+    pub const ALL: [Self; 6] = [
+        Self::Background,
+        Self::Card,
+        Self::Border,
+        Self::Foreground,
+        Self::Primary,
+        Self::Secondary,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Background => 0,
+            Self::Card => 1,
+            Self::Border => 2,
+            Self::Foreground => 3,
+            Self::Primary => 4,
+            Self::Secondary => 5,
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Card => "card",
+            Self::Border => "border",
+            Self::Foreground => "foreground",
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Background => "Background",
+            Self::Card => "Card",
+            Self::Border => "Border",
+            Self::Foreground => "Foreground",
+            Self::Primary => "Primary",
+            Self::Secondary => "Secondary",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Background => "Window canvas and sidebar backdrop",
+            Self::Card => "Elevated cards, drawers, and dropdown menus",
+            Self::Border => "Card outlines, sidebar divider, hairlines, and control borders",
+            Self::Foreground => "Primary text, headings, and window controls",
+            Self::Primary => "Primary buttons, brand mark, streak, and heatmap",
+            Self::Secondary => "Links, card stripes, active borders, and focus rings",
         }
     }
 }
 
-/// Core neutral & error RGB tokens determined solely by surface polarity.
-const fn neutral_tokens(mode: ThemeMode) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) {
-    match mode {
-        ThemeMode::Dark => (
-            Rgb::new(0x0d, 0x0d, 0x0d), // background
-            Rgb::new(0x17, 0x17, 0x17), // card
-            Rgb::new(0x29, 0x29, 0x29), // border
-            Rgb::new(0xf6, 0xf7, 0xf9), // foreground
-            Rgb::new(0x67, 0x71, 0x7e), // muted_foreground
-            Rgb::new(0x1b, 0x1b, 0x1b), // row_hover
-            Rgb::new(0xe8, 0x00, 0x3a), // danger
-        ),
-        ThemeMode::Light => (
-            Rgb::new(0xff, 0xff, 0xff), // background (crisp pure white, lighter than cards)
-            Rgb::new(0xf4, 0xf6, 0xf8), // card (soft matte light gray surface)
-            Rgb::new(0xe1, 0xe5, 0xec), // border
-            Rgb::new(0x11, 0x13, 0x18), // foreground
-            Rgb::new(0x5a, 0x63, 0x70), // muted_foreground
-            Rgb::new(0xea, 0xee, 0xf3), // row_hover
-            Rgb::new(0xd6, 0x00, 0x36), // danger
-        ),
+/// The core color seeds driving a complete HeliLog [`Palette`].
+///
+/// When `card` is `None`, card surfaces are derived automatically from
+/// `background`; when `border` is `None`, borders and hairlines are derived
+/// automatically from the active surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeSeeds {
+    pub background: Rgb,
+    /// Optional explicit card surface color (`None` = derive from `background`).
+    pub card: Option<Rgb>,
+    /// Optional explicit border/divider color (`None` = derive from surface).
+    pub border: Option<Rgb>,
+    pub foreground: Rgb,
+    pub primary: Rgb,
+    pub secondary: Rgb,
+}
+
+impl ThemeSeeds {
+    pub const fn new(background: Rgb, foreground: Rgb, primary: Rgb, secondary: Rgb) -> Self {
+        Self {
+            background,
+            card: None,
+            border: None,
+            foreground,
+            primary,
+            secondary,
+        }
+    }
+
+    pub const fn with_card(mut self, card: Option<Rgb>) -> Self {
+        self.card = card;
+        self
+    }
+
+    pub const fn with_border(mut self, border: Option<Rgb>) -> Self {
+        self.border = border;
+        self
+    }
+
+    /// Resolve the effective card surface RGB (explicit override or derived from `background`).
+    pub fn effective_card(self) -> Rgb {
+        self.card
+            .unwrap_or_else(|| derive_card_surface(self.background, self.foreground))
+    }
+
+    /// Resolve the effective border/divider RGB (explicit override or derived from surface).
+    pub fn effective_border(self) -> Rgb {
+        self.border
+            .unwrap_or_else(|| derive_border_color(self.background, self.card, self.foreground))
+    }
+
+    pub fn get(self, slot: SeedSlot) -> Rgb {
+        match slot {
+            SeedSlot::Background => self.background,
+            SeedSlot::Card => self.effective_card(),
+            SeedSlot::Border => self.effective_border(),
+            SeedSlot::Foreground => self.foreground,
+            SeedSlot::Primary => self.primary,
+            SeedSlot::Secondary => self.secondary,
+        }
+    }
+
+    pub const fn with(mut self, slot: SeedSlot, rgb: Rgb) -> Self {
+        match slot {
+            SeedSlot::Background => self.background = rgb,
+            SeedSlot::Card => self.card = Some(rgb),
+            SeedSlot::Border => self.border = Some(rgb),
+            SeedSlot::Foreground => self.foreground = rgb,
+            SeedSlot::Primary => self.primary = rgb,
+            SeedSlot::Secondary => self.secondary = rgb,
+        }
+        self
+    }
+}
+
+/// Complete theme definition: resolved polarity plus four color seeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemeSpec {
+    pub mode: ThemeMode,
+    pub seeds: ThemeSeeds,
+}
+
+/// Derived neutral surface tokens computed from `(mode, background, foreground)`.
+#[derive(Clone, Copy, Debug)]
+struct DerivedSurfaces {
+    is_light_surface: bool,
+    bg: Rgb,
+    card: Rgb,
+    border: Rgb,
+    fg: Rgb,
+    muted_fg: Rgb,
+    row_hover: Rgb,
+    danger: Rgb,
+}
+
+/// Derive the default card surface color from `background` (preserving HeliLog's
+/// tuned Dark & Light card neutrals for the default background/foreground pairs).
+pub fn derive_card_surface(bg: Rgb, fg: Rgb) -> Rgb {
+    let is_light_bg = bg.relative_luminance() > 0.35;
+    if !is_light_bg && bg == DEFAULT_DARK_BG && fg == DEFAULT_DARK_FG {
+        Rgb::new(0x17, 0x17, 0x17)
+    } else if is_light_bg && bg == DEFAULT_LIGHT_BG && fg == DEFAULT_LIGHT_FG {
+        Rgb::new(0xf4, 0xf6, 0xf8)
+    } else {
+        let step_target = if is_light_bg {
+            Rgb::new(0x0b, 0x10, 0x1a)
+        } else {
+            Rgb::new(0xff, 0xff, 0xff)
+        };
+        bg.blend(step_target, 0.045)
+    }
+}
+
+/// Derive the default border/hairline color from the active surface (preserving
+/// HeliLog's tuned Dark & Light borders for the default neutral pairs).
+pub fn derive_border_color(bg: Rgb, card_opt: Option<Rgb>, fg: Rgb) -> Rgb {
+    if card_opt.is_none() && bg == DEFAULT_DARK_BG && fg == DEFAULT_DARK_FG {
+        return Rgb::new(0x29, 0x29, 0x29);
+    }
+    if card_opt.is_none() && bg == DEFAULT_LIGHT_BG && fg == DEFAULT_LIGHT_FG {
+        return Rgb::new(0xe1, 0xe5, 0xec);
+    }
+    let card = card_opt.unwrap_or_else(|| derive_card_surface(bg, fg));
+    let is_light_surface = card.relative_luminance() > 0.35;
+    let step_target = if is_light_surface {
+        Rgb::new(0x0b, 0x10, 0x1a)
+    } else {
+        Rgb::new(0xff, 0xff, 0xff)
+    };
+    card.blend(step_target, if is_light_surface { 0.13 } else { 0.11 })
+}
+
+fn derive_surfaces(spec: ThemeSpec) -> DerivedSurfaces {
+    let bg = spec.seeds.background;
+    let card = spec.seeds.effective_card();
+    let border = spec.seeds.effective_border();
+    let is_light_surface = card.relative_luminance() > 0.35;
+    let default_dark_neutrals = spec.seeds.card.is_none()
+        && bg == DEFAULT_DARK_BG
+        && spec.seeds.foreground == DEFAULT_DARK_FG;
+    let default_light_neutrals = spec.seeds.card.is_none()
+        && bg == DEFAULT_LIGHT_BG
+        && spec.seeds.foreground == DEFAULT_LIGHT_FG;
+
+    // Preserve HeliLog's exact tuned neutrals for the default Dark & Light seeds,
+    // and smoothly derive hover/danger tokens around `card` for custom seeds.
+    let (row_hover, base_danger) = if default_dark_neutrals {
+        (Rgb::new(0x1b, 0x1b, 0x1b), Rgb::new(0xe8, 0x00, 0x3a))
+    } else if default_light_neutrals {
+        (Rgb::new(0xea, 0xee, 0xf3), Rgb::new(0xd6, 0x00, 0x36))
+    } else {
+        let step_target = if is_light_surface {
+            Rgb::new(0x0b, 0x10, 0x1a)
+        } else {
+            Rgb::new(0xff, 0xff, 0xff)
+        };
+        let row_hover = card.blend(step_target, if is_light_surface { 0.06 } else { 0.05 });
+        let danger = if is_light_surface {
+            Rgb::new(0xd6, 0x00, 0x36)
+        } else {
+            Rgb::new(0xe8, 0x00, 0x3a)
+        };
+        (row_hover, danger)
+    };
+
+    // Honor the user's chosen foreground unless contrast against `card` drops below AA,
+    // in which case adjust just enough to keep the UI legible (never locking the user out).
+    let fg = if spec.seeds.foreground.contrast_ratio(card) >= 4.5 {
+        spec.seeds.foreground
+    } else {
+        derive_surface_accent(spec.seeds.foreground, card, is_light_surface, 7.0)
+    };
+
+    let muted_fg = if default_dark_neutrals {
+        Rgb::new(0x67, 0x71, 0x7e)
+    } else if default_light_neutrals {
+        Rgb::new(0x5a, 0x63, 0x70)
+    } else {
+        let raw_muted = if is_light_surface {
+            fg.blend(card, 0.36)
+        } else {
+            card.blend(fg, 0.52)
+        };
+        derive_surface_accent(raw_muted, card, is_light_surface, 4.0)
+    };
+
+    let danger = derive_surface_accent(base_danger, card, is_light_surface, 4.0);
+
+    DerivedSurfaces {
+        is_light_surface,
+        bg,
+        card,
+        border,
+        fg,
+        muted_fg,
+        row_hover,
+        danger,
+    }
+}
+
+impl ThemeSpec {
+    pub const fn new(mode: ThemeMode, seeds: ThemeSeeds) -> Self {
+        Self { mode, seeds }
+    }
+
+    /// Derive the complete, contrast-safe [`Palette`] from this spec.
+    pub fn to_palette(self) -> Palette {
+        let s = derive_surfaces(self);
+        let is_light = s.is_light_surface;
+
+        let primary_fg = contrasting_foreground(self.seeds.primary);
+        let text_seed =
+            light_text_accent_seed(self.seeds.primary, self.seeds.secondary, is_light);
+        let primary_text = derive_surface_accent(text_seed, s.card, is_light, 4.8);
+        let secondary = derive_surface_accent(self.seeds.secondary, s.card, is_light, 4.6);
+        let button_hover = derive_hover_accent(secondary, s.card, s.fg, is_light);
+
+        Palette {
+            spec: self,
+            typography: Typography::default(),
+            background: s.bg.to_color(),
+            card: s.card.to_color(),
+            border: s.border.to_color(),
+            foreground: s.fg.to_color(),
+            muted_foreground: s.muted_fg.to_color(),
+            row_hover: s.row_hover.to_color(),
+            primary: self.seeds.primary.to_color(),
+            primary_foreground: primary_fg.to_color(),
+            primary_text: primary_text.to_color(),
+            secondary: secondary.to_color(),
+            button_hover: button_hover.to_color(),
+            danger: s.danger.to_color(),
+        }
     }
 }
 
@@ -210,11 +746,13 @@ const fn neutral_tokens(mode: ThemeMode) -> (Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb) 
 /// rather than stored as extra struct fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
-    /// Minimal `(mode, primary, secondary)` seed this palette was derived from.
+    /// `(mode, seeds)` this palette was derived from.
     pub spec: ThemeSpec,
+    /// Active UI font family and size scale applied via [`Palette::font`].
+    pub typography: Typography,
     /// Window canvas and input fills.
     pub background: Color,
-    /// Elevated cards, top nav bar, slide-over drawers, and menus.
+    /// Elevated cards, slide-over drawers, and menus.
     pub card: Color,
     /// 1px hairlines and control outlines.
     pub border: Color,
@@ -239,38 +777,71 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Attach active [`Typography`] settings (font family + size scale) to this palette.
+    pub const fn with_typography(mut self, typography: Typography) -> Self {
+        self.typography = typography;
+        self
+    }
+
+    /// Resolve a base [`TextStyle`] with the active font family and font size scale.
+    pub const fn font(&self, style: TextStyle) -> TextStyle {
+        self.typography.apply(style)
+    }
+
+    /// Resolve a base [`TextStyle`] using a specific [`FontFamily`] preview while keeping
+    /// the active font size scale (used inside the Settings Font dropdown).
+    pub const fn font_with_family(&self, style: TextStyle, family: FontFamily) -> TextStyle {
+        Typography::new(family, self.typography.size).apply(style)
+    }
+
+    /// True when the active card surface is light (drives chart strokes,
+    /// scrims, and heatmap ramp direction).
     pub fn is_light(&self) -> bool {
-        self.spec.mode == ThemeMode::Light
+        self.spec.seeds.effective_card().relative_luminance() > 0.35
     }
 
     /// Hover fill for primary buttons.
     pub fn primary_hover(&self) -> Color {
-        self.spec.primary.blend(Rgb::new(0x00, 0x00, 0x00), 0.10).to_color()
+        self.spec
+            .seeds
+            .primary
+            .blend(Rgb::new(0x00, 0x00, 0x00), 0.10)
+            .to_color()
     }
 
     /// Contrasting icon/checkmark color rendered on solid `secondary` fills.
     pub fn secondary_foreground(&self) -> Color {
-        let (_, card, ..) = neutral_tokens(self.spec.mode);
-        let secondary = derive_surface_accent(self.spec.secondary, card, self.is_light(), 4.6);
+        let s = derive_surfaces(self.spec);
+        let secondary =
+            derive_surface_accent(self.spec.seeds.secondary, s.card, s.is_light_surface, 4.6);
         contrasting_foreground(secondary).to_color()
     }
 
     /// Tinted card surface for the Dashboard's active daily streak KPI card.
     pub fn streak_active_bg(&self) -> Color {
-        let (_, card, ..) = neutral_tokens(self.spec.mode);
-        let tint_seed = light_text_accent_seed(self.spec.primary, self.spec.secondary, self.is_light());
-        card.blend(tint_seed, if self.is_light() { 0.10 } else { 0.07 })
+        let s = derive_surfaces(self.spec);
+        let tint_seed = light_text_accent_seed(
+            self.spec.seeds.primary,
+            self.spec.seeds.secondary,
+            s.is_light_surface,
+        );
+        s.card
+            .blend(tint_seed, if s.is_light_surface { 0.10 } else { 0.07 })
             .to_color()
     }
 
     /// 5-level GitHub-style Flight Activity heatmap ramp (`0` = empty, `1..=4` = quartiles).
     pub fn heatmap_levels(&self) -> [Color; 5] {
-        let (bg, card, ..) = neutral_tokens(self.spec.mode);
-        let is_light = self.is_light();
-        let ramp_seed = light_text_accent_seed(self.spec.primary, self.spec.secondary, is_light);
-        let ramp_deep = derive_surface_accent(ramp_seed, card, is_light, 4.8);
+        let s = derive_surfaces(self.spec);
+        let is_light = s.is_light_surface;
+        let ramp_seed = light_text_accent_seed(
+            self.spec.seeds.primary,
+            self.spec.seeds.secondary,
+            is_light,
+        );
+        let ramp_deep = derive_surface_accent(ramp_seed, s.card, is_light, 4.8);
         if is_light {
-            let empty = Rgb::new(0xe2, 0xe6, 0xed);
+            let empty = s.card.blend(Rgb::new(0x0b, 0x10, 0x1a), 0.08);
             let peak = if ramp_seed.contrast_ratio(ramp_deep) < 1.35 {
                 ramp_deep.blend(Rgb::new(0x00, 0x00, 0x00), 0.24)
             } else {
@@ -278,18 +849,19 @@ impl Palette {
             };
             [
                 empty.to_color(),
-                card.blend(ramp_seed, 0.28).to_color(),
-                card.blend(ramp_seed, 0.64).to_color(),
+                s.card.blend(ramp_seed, 0.28).to_color(),
+                s.card.blend(ramp_seed, 0.64).to_color(),
                 ramp_seed.blend(peak, 0.20).to_color(),
                 peak.to_color(),
             ]
         } else {
+            let empty = s.bg.blend(Rgb::new(0xff, 0xff, 0xff), 0.09);
             [
-                Rgb::new(0x20, 0x22, 0x26).to_color(),
-                bg.blend(self.spec.primary, 0.24).to_color(),
-                bg.blend(self.spec.primary, 0.46).to_color(),
-                bg.blend(self.spec.primary, 0.72).to_color(),
-                self.spec.primary.to_color(),
+                empty.to_color(),
+                s.bg.blend(self.spec.seeds.primary, 0.24).to_color(),
+                s.bg.blend(self.spec.seeds.primary, 0.46).to_color(),
+                s.bg.blend(self.spec.seeds.primary, 0.72).to_color(),
+                self.spec.seeds.primary.to_color(),
             ]
         }
     }
@@ -307,8 +879,13 @@ impl Palette {
 
     /// High-contrast secondary link color inside dark translucent pills over cover photos.
     pub fn photo_secondary(&self) -> Color {
-        derive_surface_accent(self.spec.secondary, Rgb::new(0x0d, 0x0d, 0x0d), false, 4.6)
-            .to_color()
+        derive_surface_accent(
+            self.spec.seeds.secondary,
+            Rgb::new(0x0d, 0x0d, 0x0d),
+            false,
+            4.6,
+        )
+        .to_color()
     }
 }
 
@@ -410,85 +987,118 @@ fn derive_hover_accent(secondary: Rgb, card: Rgb, fg: Rgb, is_light: bool) -> Rg
     }
 }
 
-/// Metadata + minimal [`ThemeSpec`] for a built-in theme shown in Settings → Appearance.
+/// Metadata + paired Dark/Light seeds for a built-in preset shown in Settings → Appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThemePreset {
     pub id: &'static str,
     pub name: &'static str,
     pub brand: &'static str,
-    pub subtitle: &'static str,
-    pub spec: ThemeSpec,
+    pub dark_seeds: ThemeSeeds,
+    pub light_seeds: ThemeSeeds,
 }
 
 impl ThemePreset {
-    pub fn is_light(self) -> bool {
-        self.spec.mode == ThemeMode::Light
+    pub const fn seeds_for(self, mode: ThemeMode) -> ThemeSeeds {
+        match mode {
+            ThemeMode::Dark => self.dark_seeds,
+            ThemeMode::Light => self.light_seeds,
+        }
     }
 }
+
+const DEFAULT_DARK_BG: Rgb = Rgb::new(0x0d, 0x0d, 0x0d);
+const DEFAULT_DARK_FG: Rgb = Rgb::new(0xf6, 0xf7, 0xf9);
+const DEFAULT_LIGHT_BG: Rgb = Rgb::new(0xff, 0xff, 0xff);
+const DEFAULT_LIGHT_FG: Rgb = Rgb::new(0x11, 0x13, 0x18);
 
 const LOGO_700_PRIMARY: Rgb = Rgb::new(0xc4, 0xfa, 0x00);
 const LOGO_700_SECONDARY: Rgb = Rgb::new(0x29, 0xa8, 0xe0);
 
 const GOOSKY_PRIMARY: Rgb = Rgb::new(0xeb, 0x52, 0x05);
-const GOOSKY_SECONDARY: Rgb = Rgb::new(0xff, 0xff, 0xff);
+const GOOSKY_DARK_SECONDARY: Rgb = Rgb::new(0xff, 0xff, 0xff);
+const GOOSKY_LIGHT_SECONDARY: Rgb = Rgb::new(0x11, 0x13, 0x18);
 
-/// Ordered catalog of built-in helicopter themes.
-pub const BUILTIN_THEMES: [ThemePreset; 4] = [
+/// Ordered catalog of built-in paired helicopter livery presets.
+pub const BUILTIN_PRESETS: [ThemePreset; 2] = [
     ThemePreset {
-        id: DEFAULT_THEME_ID,
-        name: "Logo 700 Dark",
+        id: PRESET_LOGO_700,
+        name: "Logo 700",
         brand: "Mikado",
-        subtitle: "Neon yellow & Mikado sky blue on carbon black",
-        spec: ThemeSpec::new(ThemeMode::Dark, LOGO_700_PRIMARY, LOGO_700_SECONDARY),
+        dark_seeds: ThemeSeeds::new(
+            DEFAULT_DARK_BG,
+            DEFAULT_DARK_FG,
+            LOGO_700_PRIMARY,
+            LOGO_700_SECONDARY,
+        ),
+        light_seeds: ThemeSeeds::new(
+            DEFAULT_LIGHT_BG,
+            DEFAULT_LIGHT_FG,
+            LOGO_700_PRIMARY,
+            LOGO_700_SECONDARY,
+        ),
     },
     ThemePreset {
-        id: THEME_LOGO_700_LIGHT_ID,
-        name: "Logo 700 Light",
-        brand: "Mikado",
-        subtitle: "Neon yellow & Mikado sky blue on crisp white",
-        spec: ThemeSpec::new(ThemeMode::Light, LOGO_700_PRIMARY, LOGO_700_SECONDARY),
-    },
-    ThemePreset {
-        id: THEME_GOOSKY_DARK_ID,
-        name: "Goosky Dark",
+        id: PRESET_GOOSKY,
+        name: "Goosky",
         brand: "Goosky",
-        subtitle: "Goosky orange & crisp white on carbon black",
-        spec: ThemeSpec::new(ThemeMode::Dark, GOOSKY_PRIMARY, GOOSKY_SECONDARY),
-    },
-    ThemePreset {
-        id: THEME_GOOSKY_LIGHT_ID,
-        name: "Goosky Light",
-        brand: "Goosky",
-        subtitle: "Goosky orange & carbon ink on crisp white",
-        spec: ThemeSpec::new(ThemeMode::Light, GOOSKY_PRIMARY, GOOSKY_SECONDARY),
+        dark_seeds: ThemeSeeds::new(
+            DEFAULT_DARK_BG,
+            DEFAULT_DARK_FG,
+            GOOSKY_PRIMARY,
+            GOOSKY_DARK_SECONDARY,
+        ),
+        light_seeds: ThemeSeeds::new(
+            DEFAULT_LIGHT_BG,
+            DEFAULT_LIGHT_FG,
+            GOOSKY_PRIMARY,
+            GOOSKY_LIGHT_SECONDARY,
+        ),
     },
 ];
 
-/// Canonicalize a persisted theme ID (handling legacy aliases and unknown IDs).
-pub fn normalize_theme_id(id: &str) -> &'static str {
-    match id.trim() {
-        DEFAULT_THEME_ID | "logo-700" => DEFAULT_THEME_ID,
-        THEME_LOGO_700_LIGHT_ID => THEME_LOGO_700_LIGHT_ID,
-        THEME_GOOSKY_DARK_ID => THEME_GOOSKY_DARK_ID,
-        THEME_GOOSKY_LIGHT_ID | "goosky" => THEME_GOOSKY_LIGHT_ID,
-        _ => DEFAULT_THEME_ID,
+/// Canonicalize a preset ID (`"logo-700"`, `"goosky"`, or `"custom"`).
+pub fn normalize_preset_id(id: &str) -> &'static str {
+    match id.trim().to_ascii_lowercase().as_str() {
+        PRESET_LOGO_700 | "logo-700-dark" | "logo-700-light" => PRESET_LOGO_700,
+        PRESET_GOOSKY | "goosky-dark" | "goosky-light" => PRESET_GOOSKY,
+        PRESET_CUSTOM => PRESET_CUSTOM,
+        _ => DEFAULT_PRESET_ID,
     }
 }
 
-/// Resolve a theme ID into its derived [`Palette`], falling back to Logo 700 Dark if unknown.
-pub fn palette_for_id(id: &str) -> Palette {
-    let canonical = normalize_theme_id(id);
-    BUILTIN_THEMES
+/// Parse a legacy top-level `theme = "..."` config value into `(mode, preset_id)`.
+pub fn parse_legacy_theme_id(id: &str) -> (ThemeMode, &'static str) {
+    match id.trim() {
+        "logo-700-light" => (ThemeMode::Light, PRESET_LOGO_700),
+        "goosky-dark" => (ThemeMode::Dark, PRESET_GOOSKY),
+        "goosky-light" | "goosky" => (ThemeMode::Light, PRESET_GOOSKY),
+        _ => (ThemeMode::Dark, PRESET_LOGO_700),
+    }
+}
+
+/// Display name for a preset ID (including `"custom"`).
+pub fn preset_display_name(id: &str) -> &'static str {
+    match normalize_preset_id(id) {
+        PRESET_LOGO_700 => "Logo 700",
+        PRESET_GOOSKY => "Goosky",
+        PRESET_CUSTOM => "Custom",
+        _ => "Logo 700",
+    }
+}
+
+/// Built-in [`ThemeSeeds`] for `preset_id` and `mode` (falls back to Logo 700).
+pub fn preset_seeds(preset_id: &str, mode: ThemeMode) -> ThemeSeeds {
+    let canonical = normalize_preset_id(preset_id);
+    BUILTIN_PRESETS
         .iter()
         .find(|preset| preset.id == canonical)
-        .unwrap_or(&BUILTIN_THEMES[0])
-        .spec
-        .to_palette()
+        .unwrap_or(&BUILTIN_PRESETS[0])
+        .seeds_for(mode)
 }
 
 /// Default palette (Logo 700 Dark).
 pub fn palette() -> Palette {
-    BUILTIN_THEMES[0].spec.to_palette()
+    ThemeSpec::new(ThemeMode::Dark, BUILTIN_PRESETS[0].dark_seeds).to_palette()
 }
 
 // ---------------------------------------------------------------------------
@@ -554,68 +1164,179 @@ mod tests {
     }
 
     #[test]
-    fn rgb_hsl_roundtrips_cleanly() {
+    fn typography_scales_text_style_and_applies_family() {
+        let base = BODY.lh(18.0).tracking(1.0);
+        let default_ty = Typography::default().apply(base);
+        assert_eq!(default_ty.size, base.size);
+        assert_eq!(default_ty.line_height, 18.0);
+        assert_eq!(default_ty.tracking, 1.0);
+        assert_eq!(default_ty.family, Family::Sans);
+
+        let large_mono = Typography::new(FontFamily::Mono, FontSize::Large).apply(base);
+        assert!((large_mono.size - base.size * 1.12).abs() < 1e-4);
+        assert!((large_mono.line_height - 18.0 * 1.12).abs() < 1e-4);
+        assert!((large_mono.tracking - 1.12).abs() < 1e-4);
+        assert_eq!(large_mono.family, Family::Mono);
+
+        // Zero line_height stays 0.0 (auto 1.25× size in Rune).
+        let auto_lh = Typography::new(FontFamily::Serif, FontSize::Small).apply(BODY);
+        assert_eq!(auto_lh.line_height, 0.0);
+        assert!((auto_lh.size - BODY.size * 0.90).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rgb_hex_parse_and_format_roundtrip() {
+        assert_eq!(Rgb::from_hex("#c4fa00"), Some(LOGO_700_PRIMARY));
+        assert_eq!(Rgb::from_hex("29A8E0"), Some(LOGO_700_SECONDARY));
+        assert_eq!(Rgb::from_hex(" #fff "), Some(Rgb::new(0xff, 0xff, 0xff)));
+        assert_eq!(Rgb::from_hex("#0aF"), Some(Rgb::new(0x00, 0xaa, 0xff)));
+        assert_eq!(Rgb::from_hex(""), None);
+        assert_eq!(Rgb::from_hex("#12345"), None);
+        assert_eq!(Rgb::from_hex("#zzzzzz"), None);
+        assert_eq!(LOGO_700_PRIMARY.to_hex(), "#c4fa00");
+        assert_eq!(DEFAULT_DARK_BG.to_hex(), "#0d0d0d");
+    }
+
+    #[test]
+    fn rgb_hsl_and_hsv_roundtrip_cleanly() {
         for rgb in [
             LOGO_700_PRIMARY,
             LOGO_700_SECONDARY,
             GOOSKY_PRIMARY,
-            GOOSKY_SECONDARY,
+            GOOSKY_DARK_SECONDARY,
             Rgb::new(0x10, 0x11, 0x14),
             Rgb::new(0x7a, 0x3b, 0xc9),
         ] {
             let (h, s, l) = rgb.to_hsl();
-            let back = Rgb::from_hsl(h, s, l);
-            assert!((rgb.r as i16 - back.r as i16).abs() <= 1);
-            assert!((rgb.g as i16 - back.g as i16).abs() <= 1);
-            assert!((rgb.b as i16 - back.b as i16).abs() <= 1);
+            let back_hsl = Rgb::from_hsl(h, s, l);
+            assert!((rgb.r as i16 - back_hsl.r as i16).abs() <= 1);
+            assert!((rgb.g as i16 - back_hsl.g as i16).abs() <= 1);
+            assert!((rgb.b as i16 - back_hsl.b as i16).abs() <= 1);
+
+            let (vh, vs, vv) = rgb.to_hsv();
+            let back_hsv = Rgb::from_hsv(vh, vs, vv);
+            assert!((rgb.r as i16 - back_hsv.r as i16).abs() <= 1);
+            assert!((rgb.g as i16 - back_hsv.g as i16).abs() <= 1);
+            assert!((rgb.b as i16 - back_hsv.b as i16).abs() <= 1);
         }
     }
 
     #[test]
-    fn normalize_theme_id_handles_aliases_and_unknown() {
-        assert_eq!(normalize_theme_id("logo-700-dark"), DEFAULT_THEME_ID);
-        assert_eq!(normalize_theme_id("logo-700"), DEFAULT_THEME_ID);
-        assert_eq!(normalize_theme_id("logo-700-light"), THEME_LOGO_700_LIGHT_ID);
-        assert_eq!(normalize_theme_id("goosky-dark"), THEME_GOOSKY_DARK_ID);
-        assert_eq!(normalize_theme_id("goosky-light"), THEME_GOOSKY_LIGHT_ID);
-        assert_eq!(normalize_theme_id("goosky"), THEME_GOOSKY_LIGHT_ID);
-        assert_eq!(normalize_theme_id("nonexistent"), DEFAULT_THEME_ID);
-        assert_eq!(normalize_theme_id(""), DEFAULT_THEME_ID);
+    fn normalize_preset_and_legacy_theme_ids() {
+        assert_eq!(normalize_preset_id("logo-700"), PRESET_LOGO_700);
+        assert_eq!(normalize_preset_id("goosky"), PRESET_GOOSKY);
+        assert_eq!(normalize_preset_id("custom"), PRESET_CUSTOM);
+        assert_eq!(normalize_preset_id("unknown"), DEFAULT_PRESET_ID);
+
+        assert_eq!(
+            parse_legacy_theme_id("logo-700-dark"),
+            (ThemeMode::Dark, PRESET_LOGO_700)
+        );
+        assert_eq!(
+            parse_legacy_theme_id("logo-700-light"),
+            (ThemeMode::Light, PRESET_LOGO_700)
+        );
+        assert_eq!(
+            parse_legacy_theme_id("goosky-dark"),
+            (ThemeMode::Dark, PRESET_GOOSKY)
+        );
+        assert_eq!(
+            parse_legacy_theme_id("goosky-light"),
+            (ThemeMode::Light, PRESET_GOOSKY)
+        );
+        assert_eq!(
+            parse_legacy_theme_id("goosky"),
+            (ThemeMode::Light, PRESET_GOOSKY)
+        );
     }
 
     #[test]
-    fn builtin_themes_derive_legible_palettes_and_monotonic_heatmaps() {
+    fn builtin_presets_derive_legible_palettes_in_dark_and_light() {
         let white = Color::srgb_u8(0xff, 0xff, 0xff);
         let dark_photo = Color::srgb_u8(0x0d, 0x0d, 0x0d);
-        for preset in BUILTIN_THEMES {
-            let p = palette_for_id(preset.id);
-            assert_eq!(p.is_light(), preset.is_light(), "is_light mismatch for {}", preset.id);
-            assert!(contrast_ratio(p.foreground, p.card) >= 10.0);
-            assert!(contrast_ratio(p.primary_text, p.card) >= 4.5);
-            assert!(contrast_ratio(p.secondary, p.card) >= 4.5);
-            assert!(contrast_ratio(white, p.danger) >= 4.0);
-            assert!(contrast_ratio(p.foreground, p.button_hover) >= 5.5);
-            assert!(contrast_ratio(p.primary_foreground, p.primary) >= 3.5);
-            assert!(contrast_ratio(p.secondary_foreground(), p.secondary) >= 3.5);
-            assert!(contrast_ratio(p.photo_secondary(), dark_photo) >= 4.5);
+        for preset in BUILTIN_PRESETS {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let p = ThemeSpec::new(mode, preset.seeds_for(mode)).to_palette();
+                assert_eq!(
+                    p.is_light(),
+                    mode.is_light(),
+                    "is_light mismatch for {} ({:?})",
+                    preset.id,
+                    mode
+                );
+                assert!(contrast_ratio(p.foreground, p.card) >= 10.0);
+                assert!(contrast_ratio(p.primary_text, p.card) >= 4.5);
+                assert!(contrast_ratio(p.secondary, p.card) >= 4.5);
+                assert!(contrast_ratio(white, p.danger) >= 4.0);
+                assert!(contrast_ratio(p.foreground, p.button_hover) >= 5.5);
+                assert!(contrast_ratio(p.primary_foreground, p.primary) >= 3.5);
+                assert!(contrast_ratio(p.secondary_foreground(), p.secondary) >= 3.5);
+                assert!(contrast_ratio(p.photo_secondary(), dark_photo) >= 4.5);
 
-            let levels = p.heatmap_levels();
-            let empty_lum = relative_luminance(levels[0]);
-            let peak_lum = relative_luminance(levels[4]);
-            assert!((peak_lum - empty_lum).abs() > 0.12);
+                let levels = p.heatmap_levels();
+                let empty_lum = relative_luminance(levels[0]);
+                let peak_lum = relative_luminance(levels[4]);
+                assert!((peak_lum - empty_lum).abs() > 0.12);
+            }
         }
     }
 
     #[test]
-    fn arbitrary_two_color_specs_always_derive_readable_palettes() {
+    fn arbitrary_four_seed_specs_always_derive_readable_palettes() {
         let specs = [
-            ThemeSpec::new(ThemeMode::Light, Rgb::new(0xff, 0xf0, 0x00), Rgb::new(0x00, 0xf0, 0xff)),
-            ThemeSpec::new(ThemeMode::Dark, Rgb::new(0x20, 0x10, 0x80), Rgb::new(0x10, 0x10, 0x10)),
-            ThemeSpec::new(ThemeMode::Light, Rgb::new(0xff, 0xff, 0xff), Rgb::new(0xff, 0xff, 0xff)),
-            ThemeSpec::new(ThemeMode::Dark, Rgb::new(0x00, 0xd4, 0xaa), Rgb::new(0xff, 0x40, 0x81)),
+            ThemeSpec::new(
+                ThemeMode::Dark,
+                ThemeSeeds::new(
+                    Rgb::new(0x16, 0x18, 0x24),
+                    Rgb::new(0xe6, 0xec, 0xff),
+                    Rgb::new(0x7a, 0xa2, 0xf7),
+                    Rgb::new(0xbb, 0x9a, 0xf7),
+                ),
+            ),
+            ThemeSpec::new(
+                ThemeMode::Dark,
+                ThemeSeeds::new(
+                    Rgb::new(0x10, 0x12, 0x18),
+                    Rgb::new(0xe6, 0xec, 0xff),
+                    Rgb::new(0xc4, 0xfa, 0x00),
+                    Rgb::new(0x29, 0xa8, 0xe0),
+                )
+                .with_card(Some(Rgb::new(0x1c, 0x22, 0x33)))
+                .with_border(Some(Rgb::new(0x3a, 0x45, 0x62))),
+            ),
+            ThemeSpec::new(
+                ThemeMode::Light,
+                ThemeSeeds::new(
+                    Rgb::new(0xfb, 0xf7, 0xee),
+                    Rgb::new(0x28, 0x24, 0x1f),
+                    Rgb::new(0xff, 0xf0, 0x00),
+                    Rgb::new(0x00, 0xf0, 0xff),
+                )
+                .with_card(Some(Rgb::new(0xff, 0xff, 0xff))),
+            ),
+            // Hostile low-contrast user seeds must still guard readability.
+            ThemeSpec::new(
+                ThemeMode::Dark,
+                ThemeSeeds::new(
+                    Rgb::new(0x12, 0x12, 0x16),
+                    Rgb::new(0x16, 0x16, 0x1a),
+                    Rgb::new(0x20, 0x10, 0x80),
+                    Rgb::new(0x10, 0x10, 0x10),
+                ),
+            ),
+            ThemeSpec::new(
+                ThemeMode::Light,
+                ThemeSeeds::new(
+                    Rgb::new(0xff, 0xff, 0xff),
+                    Rgb::new(0xf8, 0xf8, 0xf8),
+                    Rgb::new(0xff, 0xff, 0xff),
+                    Rgb::new(0xff, 0xff, 0xff),
+                ),
+            ),
         ];
         for spec in specs {
             let p = spec.to_palette();
+            assert!(contrast_ratio(p.foreground, p.card) >= 4.5);
             assert!(contrast_ratio(p.primary_text, p.card) >= 4.5);
             assert!(contrast_ratio(p.secondary, p.card) >= 4.5);
             assert!(contrast_ratio(p.foreground, p.button_hover) >= 5.5);
