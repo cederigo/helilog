@@ -1,11 +1,121 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-  <rect x="12" y="12" width="232" height="232" rx="32" fill="#0d0d0d" stroke="#c4fa00" stroke-width="10"/>
-  <g transform="translate(28, 28) scale(2.0)">
-    <rect x="13" y="24" width="74" height="7" rx="3.5" fill="#c4fa00"/>
-    <rect x="46.5" y="28" width="7" height="14" fill="#c4fa00"/>
-    <path fill-rule="evenodd" fill="#c4fa00" d="M30 52 C30 41 41 38 56 38 C71 38 82 46 82 56 C82 65 71 70 54 70 L30 62 L15 66 L15 53 L30 56 Z M68.8 51 A6.8 6.8 0 1 0 55.2 51 A6.8 6.8 0 1 0 68.8 51 Z"/>
-    <rect x="34" y="75" width="44" height="5" rx="2.5" fill="#c4fa00"/>
-    <rect x="43" y="67" width="5" height="10" fill="#c4fa00"/>
-    <rect x="64" y="67" width="5" height="10" fill="#c4fa00"/>
+  <!-- Solid carbon-black underlayer so outline, gimbals, heli nose, and screen stay high-contrast on light & dark backgrounds -->
+  <g id="carbon-backing" fill="#0D0D0D" stroke="#0D0D0D" stroke-width="10" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="78" y="20" width="100" height="14" rx="7"/>
+    <rect x="119" y="32" width="18" height="16" rx="3"/>
+    <rect x="43" y="31" width="12" height="24" rx="6"/>
+    <rect x="201" y="31" width="12" height="24" rx="6"/>
+    <path d="M 80 43
+             L 176 43
+             C 184 43 189 49 197 49
+             L 208 49
+             C 225 49 238 62 240 80
+             L 240 185
+             C 240 215 218 236 184 238
+             L 72 238
+             C 38 236 16 215 16 185
+             L 16 80
+             C 18 62 31 49 48 49
+             L 59 49
+             C 67 49 72 43 80 43 Z"/>
+  </g>
+
+  <!-- Logo 700 neon (#C4FA00) inverted TX15 silhouette -->
+  <g id="tx15-body-neon" fill="#C4FA00">
+    <rect x="78" y="20" width="100" height="14" rx="7"/>
+    <rect x="119" y="32" width="18" height="16" rx="3"/>
+    <rect x="43" y="31" width="12" height="24" rx="6"/>
+    <rect x="201" y="31" width="12" height="24" rx="6"/>
+    <path fill-rule="evenodd" d="
+      M 80 43
+      L 176 43
+      C 184 43 189 49 197 49
+      L 208 49
+      C 225 49 238 62 240 80
+      L 240 185
+      C 240 215 218 236 184 238
+      L 72 238
+      C 38 236 16 215 16 185
+      L 16 80
+      C 18 62 31 49 48 49
+      L 59 49
+      C 67 49 72 43 80 43 Z
+
+      M 67 74
+      A 28 28 0 1 0 67 130
+      A 28 28 0 1 0 67 74 Z
+
+      M 67 91
+      A 11 11 0 1 0 67 113
+      A 11 11 0 1 0 67 91 Z
+
+      M 189 74
+      A 28 28 0 1 0 189 130
+      A 28 28 0 1 0 189 74 Z
+
+      M 189 91
+      A 11 11 0 1 0 189 113
+      A 11 11 0 1 0 189 91 Z
+
+      M 111 104
+      H 145
+      A 3 3 0 0 1 145 110
+      H 131
+      V 115.5
+      A 10 10 0 0 1 134.5 132.5
+      L 139.5 138
+      H 142
+      A 2.2 2.2 0 0 1 142 142.4
+      H 133.5
+      A 2.2 2.2 0 0 1 133.5 138
+      H 134.5
+      L 131 134.2
+      A 10 10 0 0 1 125 134.2
+      L 121.5 138
+      H 122.5
+      A 2.2 2.2 0 0 1 122.5 142.4
+      H 114
+      A 2.2 2.2 0 0 1 114 138
+      H 116.5
+      L 121.5 132.5
+      A 10 10 0 0 1 125 115.5
+      V 110
+      H 111
+      A 3 3 0 0 1 111 104 Z
+
+      M 68 156
+      L 188 156
+      C 195 156 199 160 199 167
+      L 199 184
+      C 199 203 170 214 128 214
+      C 86 214 57 203 57 184
+      L 57 167
+      C 57 160 61 156 68 156 Z
+    "/>
+  </g>
+
+  <!-- Display lettering: L [H inside O helipad] G -->
+  <g id="display-text">
+    <g fill="none" stroke="#C4FA00" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 81 170 L 81 195 L 98 195" stroke-width="6.5"/>
+      <path d="M 179 174 A 12 12 0 1 0 180 191 L 180 183.5 L 170 183.5" stroke-width="6.5"/>
+    </g>
+    <path fill="#C4FA00" fill-rule="evenodd" d="
+      M 128 166
+      A 17 17 0 1 0 128 200
+      A 17 17 0 1 0 128 166 Z
+      M 120 174
+      H 124.5
+      V 180.5
+      H 131.5
+      V 174
+      H 136
+      V 192
+      H 131.5
+      V 185.5
+      H 124.5
+      V 192
+      H 120 Z
+    "/>
   </g>
 </svg>

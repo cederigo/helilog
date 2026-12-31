@@ -1,8 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
-  <rect x="13" y="24" width="74" height="7" rx="3.5" fill="currentColor"/>
-  <rect x="46.5" y="28" width="7" height="14" fill="currentColor"/>
-  <path fill-rule="evenodd" fill="currentColor" d="M30 52 C30 41 41 38 56 38 C71 38 82 46 82 56 C82 65 71 70 54 70 L30 62 L15 66 L15 53 L30 56 Z M68.8 51 A6.8 6.8 0 1 0 55.2 51 A6.8 6.8 0 1 0 68.8 51 Z"/>
-  <rect x="34" y="75" width="44" height="5" rx="2.5" fill="currentColor"/>
-  <rect x="43" y="67" width="5" height="10" fill="currentColor"/>
-  <rect x="64" y="67" width="5" height="10" fill="currentColor"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <g id="tx15-body" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Folding T-antenna -->
+    <path d="M 84 25 L 172 25" stroke-width="11"/>
+    <path d="M 128 25 L 128 45" stroke-width="11"/>
+
+    <!-- Top shoulder switches -->
+    <path d="M 49 35 L 49 51" stroke-width="10"/>
+    <path d="M 207 35 L 207 51" stroke-width="10"/>
+
+    <!-- TX15 stepped-shoulder body outline -->
+    <path d="M 82 45
+             L 174 45
+             C 182 45 187 51 195 51
+             L 206 51
+             C 222 51 234 63 236 80
+             L 236 184
+             C 236 212 216 232 184 234
+             L 72 234
+             C 40 232 20 212 20 184
+             L 20 80
+             C 22 63 34 51 50 51
+             L 61 51
+             C 69 51 74 45 82 45 Z"
+          stroke-width="12"/>
+
+    <!-- Left & right gimbals -->
+    <circle cx="67" cy="102" r="24" stroke-width="10"/>
+    <circle cx="189" cy="102" r="24" stroke-width="10"/>
+
+    <!-- Front-view helicopter silhouette built from the power button ("nose") -->
+    <g id="heli-power-nose">
+      <path d="M 111 107 L 145 107" stroke-width="4.8"/>
+      <path d="M 128 107 L 128 121" stroke-width="5"/>
+      <path d="M 134 116.5 A 9.5 9.5 0 1 1 122 116.5" stroke-width="5"/>
+      <path d="M 123 134 L 118 140 M 115 140 L 121 140" stroke-width="4.2"/>
+      <path d="M 133 134 L 138 140 M 135 140 L 141 140" stroke-width="4.2"/>
+    </g>
+
+    <!-- Compact TX15 smiling display bezel -->
+    <path id="display-bezel" d="M 69 156
+             L 187 156
+             C 194 156 198 160 198 167
+             L 198 184
+             C 198 202 169 213 128 213
+             C 87 213 58 202 58 184
+             L 58 167
+             C 58 160 62 156 69 156 Z"
+          stroke-width="7.5"/>
+  </g>
+
+  <!-- Gimbal stick dots -->
+  <g id="gimbal-sticks" fill="currentColor">
+    <circle cx="67" cy="102" r="8.5"/>
+    <circle cx="189" cy="102" r="8.5"/>
+  </g>
+
+  <!-- Display lettering: L [H inside O helipad] G -->
+  <g id="display-text" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 83 171 L 83 194 L 99 194" stroke-width="5.5"/>
+    <circle cx="128" cy="183" r="14.5" stroke-width="4.8"/>
+    <path d="M 122.5 176.5 L 122.5 189.5 M 133.5 176.5 L 133.5 189.5 M 122.5 183 L 133.5 183" stroke-width="4"/>
+    <path d="M 178 175 A 11.5 11.5 0 1 0 179 190.5 L 179 183.5 L 169.5 183.5" stroke-width="5.5"/>
+  </g>
 </svg>

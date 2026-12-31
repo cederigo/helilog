@@ -1,6 +1,6 @@
 //! Fixed-width left sidebar navigation shell:
 //! - Flat canvas (`p.background`) separated from the content pane by a hairline
-//! - Compact `44×44` outlined square logo + `HELILOG` wordmark at top
+//! - Compact `44×44` theme-adaptive TX15 brand logo + `HELILOG` wordmark at top
 //! - Minimal icon-accent-only navigation (`Activity`, `Flights`, `Models`, `Batteries`)
 //! - Primary `+ Log Flight` CTA pinned above `Settings` in the bottom footer
 
